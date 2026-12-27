@@ -76,6 +76,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateStatus: TextView
     private lateinit var btnUpdateLater: TextView
     private lateinit var btnUpdateNow: TextView
+    private lateinit var exitOverlay: View
+    private lateinit var btnExitCancel: TextView
+    private lateinit var btnExitConfirm: TextView
 
     private val navViews = ArrayList<View>()
     private val navLabels = ArrayList<TextView>()
@@ -90,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     private var railExpanded = false
     private var pendingApkFile: java.io.File? = null
     private var isDownloadingUpdate = false
+    private var lastFocusedBeforeExit: View? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideToast = Runnable { toastView.visibility = View.GONE }
@@ -121,6 +125,9 @@ class MainActivity : AppCompatActivity() {
         updateStatus = findViewById(R.id.updateStatus)
         btnUpdateLater = findViewById(R.id.btnUpdateLater)
         btnUpdateNow = findViewById(R.id.btnUpdateNow)
+        exitOverlay = findViewById(R.id.exitOverlay)
+        btnExitCancel = findViewById(R.id.btnExitCancel)
+        btnExitConfirm = findViewById(R.id.btnExitConfirm)
 
         btnUpdateNow.setOnFocusChangeListener { _, hasFocus ->
             btnUpdateNow.setTextColor(
@@ -130,6 +137,15 @@ class MainActivity : AppCompatActivity() {
         btnUpdateLater.setOnClickListener {
             if (!isDownloadingUpdate) updateOverlay.visibility = View.GONE
         }
+
+        btnExitConfirm.setOnFocusChangeListener { _, hasFocus ->
+            btnExitConfirm.setTextColor(
+                ContextCompat.getColor(this, if (hasFocus) R.color.white else R.color.tv_dark_text)
+            )
+        }
+        btnExitCancel.setOnClickListener { hideExitDialog() }
+        btnExitConfirm.setOnClickListener { finish() }
+        exitOverlay.setOnClickListener { hideExitDialog() }
 
         buildNavRail()
         updateHudBadges()
@@ -153,9 +169,10 @@ class MainActivity : AppCompatActivity() {
                     updateOverlay.visibility == View.VISIBLE -> {
                         if (!isDownloadingUpdate) updateOverlay.visibility = View.GONE
                     }
+                    exitOverlay.visibility == View.VISIBLE -> hideExitDialog()
                     currentScreen == Screen.DETAIL -> navigate(prevScreen)
                     currentScreen != Screen.HOME -> navigate(Screen.HOME)
-                    else -> finish()
+                    else -> showExitDialog()
                 }
             }
         })
@@ -1147,8 +1164,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showExitDialog() {
+        if (isFinishing || isDestroyed || exitOverlay.visibility == View.VISIBLE) return
+        lastFocusedBeforeExit = currentFocus
+        setRailExpanded(false)
+        exitOverlay.visibility = View.VISIBLE
+        btnExitCancel.post { btnExitCancel.requestFocus() }
+    }
+
+    private fun hideExitDialog() {
+        if (exitOverlay.visibility != View.VISIBLE) return
+        exitOverlay.visibility = View.GONE
+        val prev = lastFocusedBeforeExit
+        lastFocusedBeforeExit = null
+        if (prev != null && prev.isAttachedToWindow && prev.isFocusable && prev.visibility == View.VISIBLE) {
+            prev.post { prev.requestFocus() }
+        } else {
+            navViews.firstOrNull()?.post { navViews.firstOrNull()?.requestFocus() }
+        }
+    }
+
     private fun showUpdateDialog(info: UpdateInfo) {
-        if (isFinishing || isDestroyed) return
+        if (isFinishing || isDestroyed || exitOverlay.visibility == View.VISIBLE) return
         val localVer = AppUpdater.currentVersion(this)
         val sizeMb = if (info.apkSizeBytes > 0L) {
             " · ${String.format(Locale.US, "%.1f MB", info.apkSizeBytes / (1024.0 * 1024.0))}"
