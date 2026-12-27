@@ -387,6 +387,10 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_GENRE_COVERS, obj.toString()).apply()
     }
 
+    var lastUpdateCheckMs: Long
+        get() = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
+        set(value) = sp.edit().putLong(KEY_LAST_UPDATE_CHECK, value).apply()
+
     companion object {
         private const val KEY_IDIOMA = "idioma"
         private const val KEY_SERVIDOR = "servidor"
@@ -398,6 +402,7 @@ class Prefs(context: Context) {
         private const val KEY_GENRE_COVERS = "genre_covers"
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_SEARCH_HISTORY = "search_history"
+        private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
         private const val WATCHED_THRESHOLD_PCT = 90
         private const val MAX_EPISODE_ENTRIES = 500
         private const val MAX_FAVORITES = 60

@@ -11,6 +11,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -27,6 +28,8 @@ import com.doramatv.app.data.EpisodeItem
 import com.doramatv.app.data.MediaItem
 import com.doramatv.app.data.RowSection
 import com.doramatv.app.data.SeriesDetail
+import com.doramatv.app.util.AppUpdater
+import com.doramatv.app.util.UpdateInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -66,6 +69,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var serverBadge: TextView
     private lateinit var clockView: TextView
     private lateinit var toastView: TextView
+    private lateinit var updateOverlay: View
+    private lateinit var updateMeta: TextView
+    private lateinit var updateNotes: TextView
+    private lateinit var updateProgress: ProgressBar
+    private lateinit var updateStatus: TextView
+    private lateinit var btnUpdateLater: TextView
+    private lateinit var btnUpdateNow: TextView
 
     private val navViews = ArrayList<View>()
     private val navLabels = ArrayList<TextView>()
@@ -78,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     private var loadJob: Job? = null
     private var pageJob: Job? = null
     private var railExpanded = false
+    private var pendingApkFile: java.io.File? = null
+    private var isDownloadingUpdate = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideToast = Runnable { toastView.visibility = View.GONE }
@@ -102,6 +114,22 @@ class MainActivity : AppCompatActivity() {
         serverBadge = findViewById(R.id.tvServerBadge)
         clockView = findViewById(R.id.tvClock)
         toastView = findViewById(R.id.tvToast)
+        updateOverlay = findViewById(R.id.updateOverlay)
+        updateMeta = findViewById(R.id.updateMeta)
+        updateNotes = findViewById(R.id.updateNotes)
+        updateProgress = findViewById(R.id.updateProgress)
+        updateStatus = findViewById(R.id.updateStatus)
+        btnUpdateLater = findViewById(R.id.btnUpdateLater)
+        btnUpdateNow = findViewById(R.id.btnUpdateNow)
+
+        btnUpdateNow.setOnFocusChangeListener { _, hasFocus ->
+            btnUpdateNow.setTextColor(
+                ContextCompat.getColor(this, if (hasFocus) R.color.white else R.color.tv_dark_text)
+            )
+        }
+        btnUpdateLater.setOnClickListener {
+            if (!isDownloadingUpdate) updateOverlay.visibility = View.GONE
+        }
 
         buildNavRail()
         updateHudBadges()
@@ -122,6 +150,9 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    updateOverlay.visibility == View.VISIBLE -> {
+                        if (!isDownloadingUpdate) updateOverlay.visibility = View.GONE
+                    }
                     currentScreen == Screen.DETAIL -> navigate(prevScreen)
                     currentScreen != Screen.HOME -> navigate(Screen.HOME)
                     else -> finish()
@@ -130,6 +161,12 @@ class MainActivity : AppCompatActivity() {
         })
 
         navigate(Screen.HOME)
+
+        // Silent auto-check at most once every 12 hours
+        val now = System.currentTimeMillis()
+        if (now - app.prefs.lastUpdateCheckMs > 12L * 60L * 60L * 1000L) {
+            checkForUpdates(manual = false)
+        }
     }
 
     override fun onResume() {
@@ -137,6 +174,14 @@ class MainActivity : AppCompatActivity() {
         updateHudBadges()
         handler.removeCallbacks(clockTick)
         handler.post(clockTick)
+        // Resume installation if user just granted "unknown sources" permission
+        val apk = pendingApkFile
+        if (apk != null && apk.exists() && AppUpdater.canInstallPackages(this)) {
+            pendingApkFile = null
+            updateOverlay.visibility = View.GONE
+            AppUpdater.installApk(this, apk)
+            return
+        }
         if (currentScreen == Screen.HOME && homeRowsCache != null) {
             showHome(useCache = true)
         }
@@ -991,11 +1036,13 @@ class MainActivity : AppCompatActivity() {
         val rowLowRam = root.findViewById<View>(R.id.rowLowRam)
         val rowCache = root.findViewById<View>(R.id.rowCache)
         val rowClearCache = root.findViewById<View>(R.id.rowClearCache)
+        val rowCheckUpdate = root.findViewById<View>(R.id.rowCheckUpdate)
         val valIdioma = root.findViewById<TextView>(R.id.valIdioma)
         val valServidor = root.findViewById<TextView>(R.id.valServidor)
         val valLowRam = root.findViewById<TextView>(R.id.valLowRam)
         val valCache = root.findViewById<TextView>(R.id.valCache)
         val valClearCache = root.findViewById<TextView>(R.id.valClearCache)
+        val valVersion = root.findViewById<TextView>(R.id.valVersion)
         val detailTitle = root.findViewById<TextView>(R.id.settingsDetailTitle)
         val detailBody = root.findViewById<TextView>(R.id.settingsDetailBody)
 
@@ -1013,6 +1060,7 @@ class MainActivity : AppCompatActivity() {
             )
             valCache.text = "${app.prefs.cacheMb} MB"
             valClearCache.text = formatMb(app.imageLoader.getDiskCacheBytes())
+            valVersion.text = "v${AppUpdater.currentVersion(this)}"
             updateHudBadges()
         }
 
@@ -1050,6 +1098,11 @@ class MainActivity : AppCompatActivity() {
             "Limpiar caché ahora",
             "Elimina de inmediato todas las portadas cacheadas en disco y memoria RAM para recuperar espacio en TV Boxes."
         )
+        bindDetailOnFocus(
+            rowCheckUpdate,
+            "Buscar actualizaciones",
+            "Consulta la última versión firmada en el repositorio público KyVexo/DoramaTV y descarga el APK directamente en la TV."
+        )
 
         rowIdioma.setOnClickListener { app.prefs.cycleIdioma(); refresh() }
         rowServidor.setOnClickListener { app.prefs.cycleServidor(); refresh() }
@@ -1069,9 +1122,89 @@ class MainActivity : AppCompatActivity() {
             refresh()
             showToast("Caché liberada (${formatMb(freed)})")
         }
+        rowCheckUpdate.setOnClickListener {
+            checkForUpdates(manual = true)
+        }
 
         refresh()
         rowIdioma.requestFocus()
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (manual) showToast("Buscando actualizaciones…")
+        lifecycleScope.launch {
+            try {
+                val info = AppUpdater.checkForUpdate(this@MainActivity)
+                app.prefs.lastUpdateCheckMs = System.currentTimeMillis()
+                if (info != null) {
+                    showUpdateDialog(info)
+                } else if (manual) {
+                    showToast("Ya tienes la última versión (v${AppUpdater.currentVersion(this@MainActivity)})")
+                }
+            } catch (e: Exception) {
+                if (manual) showToast("No se pudo comprobar actualizaciones")
+            }
+        }
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        if (isFinishing || isDestroyed) return
+        val localVer = AppUpdater.currentVersion(this)
+        val sizeMb = if (info.apkSizeBytes > 0L) {
+            " · ${String.format(Locale.US, "%.1f MB", info.apkSizeBytes / (1024.0 * 1024.0))}"
+        } else ""
+        updateMeta.text = "v$localVer → ${info.tag}$sizeMb"
+        updateNotes.text = info.notes
+        updateProgress.visibility = View.GONE
+        updateProgress.progress = 0
+        updateStatus.visibility = View.GONE
+        btnUpdateNow.isEnabled = true
+        btnUpdateLater.isEnabled = true
+        btnUpdateNow.text = "Actualizar ahora"
+
+        btnUpdateNow.setOnClickListener {
+            if (isDownloadingUpdate) return@setOnClickListener
+            isDownloadingUpdate = true
+            btnUpdateNow.isEnabled = false
+            btnUpdateLater.isEnabled = false
+            updateProgress.visibility = View.VISIBLE
+            updateStatus.visibility = View.VISIBLE
+            updateStatus.text = "Descargando… 0%"
+
+            lifecycleScope.launch {
+                try {
+                    val apkFile = AppUpdater.downloadApk(this@MainActivity, info.apkUrl) { pct ->
+                        runOnUiThread {
+                            updateProgress.progress = pct
+                            updateStatus.text = "Descargando… $pct%"
+                        }
+                    }
+                    isDownloadingUpdate = false
+                    if (AppUpdater.canInstallPackages(this@MainActivity)) {
+                        updateOverlay.visibility = View.GONE
+                        AppUpdater.installApk(this@MainActivity, apkFile)
+                    } else {
+                        pendingApkFile = apkFile
+                        updateStatus.text = "Permite instalar apps desconocidas para continuar"
+                        btnUpdateLater.isEnabled = true
+                        btnUpdateNow.isEnabled = true
+                        btnUpdateNow.text = "Abrir permisos"
+                        btnUpdateNow.setOnClickListener {
+                            AppUpdater.openUnknownSourcesSettings(this@MainActivity)
+                        }
+                        AppUpdater.openUnknownSourcesSettings(this@MainActivity)
+                    }
+                } catch (e: Exception) {
+                    isDownloadingUpdate = false
+                    btnUpdateNow.isEnabled = true
+                    btnUpdateLater.isEnabled = true
+                    updateStatus.text = "Error: ${e.message ?: "falló la descarga"}"
+                }
+            }
+        }
+
+        updateOverlay.visibility = View.VISIBLE
+        btnUpdateNow.requestFocus()
     }
 
     private fun openPlayer(
