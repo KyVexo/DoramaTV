@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Approved Doramasia Rose 1280x720 Android TV Leanback palette -->
+    <color name="tv_bg">#07070D</color>
+    <color name="tv_rail_bg">#E607070D</color>
+    <color name="tv_surface">#141422</color>
+    <color name="tv_surface_2">#1E1E31</color>
+    <color name="tv_border">#24FFFFFF</color>
+    <color name="tv_accent">#E11D48</color>
+    <color name="tv_accent_bright">#F43F5E</color>
+    <color name="tv_accent_soft">#3CE11D48</color>
+    <color name="tv_accent_focus">#5CE11D48</color>
+    <color name="tv_highlight">#FDA4AF</color>
+    <color name="tv_text">#F6F5FC</color>
+    <color name="tv_text_secondary">#C8C5DE</color>
+    <color name="tv_muted">#9390AC</color>
+    <color name="tv_ok">#34D399</color>
+    <color name="tv_warn">#FBBF24</color>
+    <color name="tv_error">#F87171</color>
+    <color name="tv_badge_bg">#D907070D</color>
+    <color name="white">#FFFFFF</color>
+    <color name="tv_dark_text">#090910</color>
+    <color name="transparent">#00000000</color>
+</resources>
