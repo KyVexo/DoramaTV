@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.doramatv.app.DoramaApp
 import com.doramatv.app.R
@@ -41,6 +42,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private val serverOptions = listOf(
         ServerOption("mixdrop", "Mixdrop", "MP4 directo · Verificado"),
+        ServerOption("ok", "Ok", "MP4 · Ok.ru"),
+        ServerOption("streamwish", "Streamwish", "HLS · Adaptativo"),
+        ServerOption("vidhide", "VidHide", "HLS · Adaptativo"),
         ServerOption("voe", "Voe", "720p · H.264 HLS"),
         ServerOption("streamtape", "StreamTape", "MP4 · Respaldo"),
         ServerOption("uqload", "Uqload", "MP4 · Respaldo"),
@@ -63,10 +67,16 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var btnSeekBack: TextView
     private lateinit var btnSeekFwd: TextView
     private lateinit var btnNext: TextView
+    private lateinit var btnResize: TextView
     private lateinit var btnLang: TextView
     private lateinit var btnServer: TextView
     private lateinit var serverPickerPanel: LinearLayout
     private lateinit var serverPickerList: LinearLayout
+    private lateinit var nextEpisodeCard: LinearLayout
+    private lateinit var nextEpTitle: TextView
+    private lateinit var nextEpCountdown: TextView
+    private lateinit var btnNextEpNow: TextView
+    private lateinit var btnNextEpCancel: TextView
 
     private var player: ExoPlayer? = null
     private var resolveJob: Job? = null
@@ -86,11 +96,18 @@ class PlayerActivity : AppCompatActivity() {
     private var currentServerOverride: String? = null
     private var currentServerName: String = ""
     private var currentResolvedLang: String = ""
+    private var lastStreamUrl: String? = null
+    private var lastStreamMime: String = "video/mp4"
+    private var lastStreamHeaders: Map<String, String> = emptyMap()
     private val failedServers = LinkedHashSet<String>()
     private var fallbackInProgress: Boolean = false
+    private var networkRetryDone: Boolean = false
     private var serverPickerVisible: Boolean = false
     private var osdVisible: Boolean = true
     private var userSeeking: Boolean = false
+    private var resizeModeIndex: Int = 0
+    private var nextPromptDismissed: Boolean = false
+    private var nextCountdownSec: Int = 15
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideOsdRunnable = Runnable { setOsdVisible(false) }
@@ -98,6 +115,7 @@ class PlayerActivity : AppCompatActivity() {
         override fun run() {
             updateProgressUi()
             saveProgressSnapshot()
+            checkNextEpisodePrompt()
             handler.postDelayed(this, 1_000L)
         }
     }
@@ -142,10 +160,16 @@ class PlayerActivity : AppCompatActivity() {
         btnSeekBack = findViewById(R.id.btnPlayerSeekBack)
         btnSeekFwd = findViewById(R.id.btnPlayerSeekFwd)
         btnNext = findViewById(R.id.btnPlayerNext)
+        btnResize = findViewById(R.id.btnPlayerResize)
         btnLang = findViewById(R.id.btnPlayerLang)
         btnServer = findViewById(R.id.btnPlayerServer)
         serverPickerPanel = findViewById(R.id.serverPickerPanel)
         serverPickerList = findViewById(R.id.serverPickerList)
+        nextEpisodeCard = findViewById(R.id.nextEpisodeCard)
+        nextEpTitle = findViewById(R.id.nextEpTitle)
+        nextEpCountdown = findViewById(R.id.nextEpCountdown)
+        btnNextEpNow = findViewById(R.id.btnNextEpNow)
+        btnNextEpCancel = findViewById(R.id.btnNextEpCancel)
     }
 
     private fun setupControls() {
@@ -156,11 +180,17 @@ class PlayerActivity : AppCompatActivity() {
                 ContextCompat.getColor(this, if (hasFocus) R.color.white else R.color.tv_dark_text)
             )
         }
+        btnNextEpNow.setOnFocusChangeListener { _, hasFocus ->
+            btnNextEpNow.setTextColor(
+                ContextCompat.getColor(this, if (hasFocus) R.color.white else R.color.tv_dark_text)
+            )
+        }
         btnPlayPause.setOnClickListener { togglePlayPause(); scheduleOsdHide() }
         btnSeekBack.setOnClickListener { seekBy(-10_000L); scheduleOsdHide() }
         btnSeekFwd.setOnClickListener { seekBy(10_000L); scheduleOsdHide() }
         btnNext.visibility = if (isMovie) View.GONE else View.VISIBLE
         btnNext.setOnClickListener { playNextEpisode() }
+        btnResize.setOnClickListener { cycleResizeMode(); scheduleOsdHide() }
         btnLang.setOnClickListener {
             setServerPickerVisible(false)
             failedServers.clear()
@@ -169,6 +199,11 @@ class PlayerActivity : AppCompatActivity() {
             resolveAndPlay(keepPosition = true)
         }
         btnServer.setOnClickListener { setServerPickerVisible(!serverPickerVisible) }
+        btnNextEpNow.setOnClickListener { playNextEpisode() }
+        btnNextEpCancel.setOnClickListener {
+            nextPromptDismissed = true
+            nextEpisodeCard.visibility = View.GONE
+        }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(sb: SeekBar?) {
@@ -196,6 +231,60 @@ class PlayerActivity : AppCompatActivity() {
 
         playerView.setOnClickListener {
             if (serverPickerVisible) setServerPickerVisible(false) else setOsdVisible(!osdVisible)
+        }
+    }
+
+    private fun cycleResizeMode() {
+        resizeModeIndex = (resizeModeIndex + 1) % 3
+        when (resizeModeIndex) {
+            1 -> {
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                btnResize.text = "Llenar"
+            }
+            2 -> {
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                btnResize.text = "Zoom"
+            }
+            else -> {
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                btnResize.text = "Ajustar"
+            }
+        }
+    }
+
+    private fun findNextEpisodeNumber(): Int? {
+        if (isMovie) return null
+        return if (episodeNumbers.isNotEmpty()) {
+            val idx = episodeNumbers.indexOf(episodeNumber)
+            if (idx in 0 until episodeNumbers.lastIndex) episodeNumbers[idx + 1] else null
+        } else {
+            episodeNumber + 1
+        }
+    }
+
+    private fun checkNextEpisodePrompt() {
+        if (isMovie || nextPromptDismissed) return
+        val p = player ?: return
+        val dur = p.duration
+        val pos = p.currentPosition
+        if (dur <= 60_000L || pos <= 0L) return
+        val remainingMs = dur - pos
+        val nextNum = findNextEpisodeNumber() ?: return
+        if (remainingMs in 1..45_000L) {
+            if (nextEpisodeCard.visibility != View.VISIBLE) {
+                nextCountdownSec = (remainingMs / 1000L).toInt().coerceIn(5, 15)
+                nextEpTitle.text = "Siguiente: T$seasonNumber · Cap $nextNum"
+                nextEpisodeCard.visibility = View.VISIBLE
+                btnNextEpNow.requestFocus()
+            } else if (p.isPlaying) {
+                nextCountdownSec = (nextCountdownSec - 1).coerceAtLeast(0)
+            }
+            nextEpCountdown.text = if (nextCountdownSec > 0) "Iniciando en ${nextCountdownSec}s" else "Cargando…"
+            if (nextCountdownSec == 0 && p.isPlaying) {
+                playNextEpisode()
+            }
+        } else if (nextEpisodeCard.visibility == View.VISIBLE) {
+            nextEpisodeCard.visibility = View.GONE
         }
     }
 
@@ -288,6 +377,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         fallbackInProgress = false
+        networkRetryDone = false
+        nextPromptDismissed = false
+        nextEpisodeCard.visibility = View.GONE
         resolveJob?.cancel()
         releasePlayer()
         loadingBox.visibility = View.VISIBLE
@@ -305,10 +397,14 @@ class PlayerActivity : AppCompatActivity() {
                     episodeSlug = episodeSlug,
                     overrideLang = currentLangOverride,
                     overrideServer = currentServerOverride,
-                    excludeServers = failedServers
+                    excludeServers = failedServers,
+                    onStatus = { msg -> runOnUiThread { loadingText.text = msg } }
                 )
                 currentServerName = src.serverName
                 currentResolvedLang = src.language
+                lastStreamUrl = src.url
+                lastStreamMime = src.mimeType
+                lastStreamHeaders = src.headers
                 updateHeaderText()
                 startExoPlayer(src.url, src.mimeType, src.headers, resumePos)
             } catch (e: Exception) {
@@ -370,12 +466,13 @@ class PlayerActivity : AppCompatActivity() {
                     Player.STATE_BUFFERING -> loadingBox.visibility = View.VISIBLE
                     Player.STATE_READY -> {
                         loadingBox.visibility = View.GONE
+                        networkRetryDone = false
                         updateProgressUi()
                         scheduleOsdHide()
                     }
                     Player.STATE_ENDED -> {
                         app.prefs.markEpisodeWatched(slug, seasonNumber, episodeNumber)
-                        if (!isMovie) playNextEpisode() else finish()
+                        if (!isMovie && findNextEpisodeNumber() != null) playNextEpisode() else finish()
                     }
                     else -> Unit
                 }
@@ -424,6 +521,26 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                // Phase 1: single auto-reconnect on transient Wi-Fi / IO drop before changing server
+                val isIo = error.errorCode in setOf(
+                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                    PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )
+                val cachedUrl = lastStreamUrl
+                if (isIo && !networkRetryDone && !cachedUrl.isNullOrEmpty()) {
+                    networkRetryDone = true
+                    val pos = player?.currentPosition ?: resumePosMs
+                    loadingBox.visibility = View.VISIBLE
+                    loadingText.text = "Reconectando con $currentServerName…"
+                    handler.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            releasePlayer()
+                            startExoPlayer(cachedUrl, lastStreamMime, lastStreamHeaders, pos)
+                        }
+                    }, 1_500L)
+                    return
+                }
                 tryNextServerFallback("Error en ${currentServerName.ifEmpty { "servidor" }}")
             }
         })
@@ -452,16 +569,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun playNextEpisode() {
-        val nextEp = if (episodeNumbers.isNotEmpty()) {
-            val idx = episodeNumbers.indexOf(episodeNumber)
-            if (idx in 0 until episodeNumbers.lastIndex) episodeNumbers[idx + 1] else return
-        } else {
-            episodeNumber + 1
-        }
+        val nextEp = findNextEpisodeNumber() ?: return
         saveProgressSnapshot()
         episodeNumber = nextEp
         episodeSlug = "$slug-${seasonNumber}x$episodeNumber"
         failedServers.clear()
+        nextEpisodeCard.visibility = View.GONE
         resolveAndPlay(keepPosition = false)
     }
 
@@ -517,7 +630,12 @@ class PlayerActivity : AppCompatActivity() {
                 setServerPickerVisible(false)
                 return true
             }
-            if (!osdVisible && event.keyCode in setOf(
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && nextEpisodeCard.visibility == View.VISIBLE) {
+                nextPromptDismissed = true
+                nextEpisodeCard.visibility = View.GONE
+                return true
+            }
+            if (!osdVisible && nextEpisodeCard.visibility != View.VISIBLE && event.keyCode in setOf(
                     KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_DPAD_LEFT,

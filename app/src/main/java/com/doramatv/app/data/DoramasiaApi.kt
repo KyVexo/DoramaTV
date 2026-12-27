@@ -213,12 +213,20 @@ class DoramasiaApi(private val prefs: Prefs) {
         }
     }
 
-    suspend fun loadMovies(page: Int = 1, genreSlug: String? = null): List<MediaItem> = withContext(Dispatchers.IO) {
-        val filter = if (genreSlug.isNullOrBlank()) "" else """, filter: { genreSlug: "$genreSlug" }"""
+    suspend fun loadMovies(
+        page: Int = 1,
+        genreSlug: String? = null,
+        sort: String = "POPULARITY_DESC",
+        country: String? = null
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val filters = ArrayList<String>()
+        if (!genreSlug.isNullOrBlank()) filters.add("""genreSlug: "$genreSlug"""")
+        if (!country.isNullOrBlank()) filters.add("""country: "$country"""")
+        val filterArg = if (filters.isEmpty()) "" else ", filter: { ${filters.joinToString(", ")} }"
         val data = gql(
             """
             query {
-              paginationMovie(page: $page, limit: 30, sort: POPULARITY_DESC$filter) {
+              paginationMovie(page: $page, limit: 30, sort: $sort$filterArg) {
                 items { _id name name_es slug overview poster_path backdrop_path release_date country }
               }
             }
@@ -227,12 +235,22 @@ class DoramasiaApi(private val prefs: Prefs) {
         parseList(data.optJSONObject("paginationMovie")?.optJSONArray("items"), isMovie = true)
     }
 
-    suspend fun loadDoramas(page: Int = 1, genreSlug: String? = null): List<MediaItem> = withContext(Dispatchers.IO) {
-        val filter = if (genreSlug.isNullOrBlank()) "" else """, filter: { genreSlug: "$genreSlug" }"""
+    suspend fun loadDoramas(
+        page: Int = 1,
+        genreSlug: String? = null,
+        sort: String = "POPULARITY_DESC",
+        isFinish: Boolean? = null,
+        country: String? = null
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val filters = ArrayList<String>()
+        if (!genreSlug.isNullOrBlank()) filters.add("""genreSlug: "$genreSlug"""")
+        if (isFinish != null) filters.add("isFinish: $isFinish")
+        if (!country.isNullOrBlank()) filters.add("""country: "$country"""")
+        val filterArg = if (filters.isEmpty()) "" else ", filter: { ${filters.joinToString(", ")} }"
         val data = gql(
             """
             query {
-              paginationDorama(page: $page, limit: 30, sort: POPULARITY_DESC$filter) {
+              paginationDorama(page: $page, limit: 30, sort: $sort$filterArg) {
                 items { _id name name_es slug overview poster_path backdrop_path first_air_date country number_of_episodes_online }
               }
             }
@@ -241,16 +259,41 @@ class DoramasiaApi(private val prefs: Prefs) {
         parseList(data.optJSONObject("paginationDorama")?.optJSONArray("items"), isMovie = false)
     }
 
-    suspend fun loadGenre(slug: String): List<MediaItem> = withContext(Dispatchers.IO) {
-        coroutineScope {
-            val d = async { try { loadDoramas(1, slug) } catch (_: Exception) { emptyList() } }
-            val m = async { try { loadMovies(1, slug) } catch (_: Exception) { emptyList() } }
-            val out = ArrayList<MediaItem>()
-            out.addAll(d.await())
-            out.addAll(m.await().take(12))
-            out.distinctBy { "${it.isMovie}_${it.id}" }
+    suspend fun loadSimilar(mediaId: String, isMovie: Boolean, limit: Int = 12): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (isMovie) {
+                    val data = gql(
+                        """query(${'$'}id: String!, ${'$'}l: Int) { similarsMovies(movie_id: ${'$'}id, limit: ${'$'}l) { _id name name_es slug overview poster_path backdrop_path release_date country } }""",
+                        JSONObject().put("id", mediaId).put("l", limit)
+                    )
+                    parseList(data.optJSONArray("similarsMovies"), isMovie = true)
+                } else {
+                    val data = gql(
+                        """query(${'$'}id: String!, ${'$'}l: Int) { similarsDoramas(dorama_id: ${'$'}id, limit: ${'$'}l) { _id name name_es slug overview poster_path backdrop_path first_air_date country number_of_episodes_online } }""",
+                        JSONObject().put("id", mediaId).put("l", limit)
+                    )
+                    parseList(data.optJSONArray("similarsDoramas"), isMovie = false)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
-    }
+
+    suspend fun loadGenre(slug: String, page: Int = 1, country: String? = null): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                val d = async { try { loadDoramas(page, slug, country = country) } catch (_: Exception) { emptyList() } }
+                val m = async {
+                    if (page == 1) try { loadMovies(1, slug, country = country) } catch (_: Exception) { emptyList() }
+                    else emptyList()
+                }
+                val out = ArrayList<MediaItem>()
+                out.addAll(d.await())
+                out.addAll(m.await().take(12))
+                out.distinctBy { "${it.isMovie}_${it.id}" }
+            }
+        }
 
     suspend fun search(query: String): List<MediaItem> = withContext(Dispatchers.IO) {
         val q = query.trim()
@@ -423,7 +466,8 @@ class DoramasiaApi(private val prefs: Prefs) {
         episodeSlug: String? = null,
         overrideLang: String? = null,
         overrideServer: String? = null,
-        excludeServers: Set<String> = emptySet()
+        excludeServers: Set<String> = emptySet(),
+        onStatus: ((String) -> Unit)? = null
     ): StreamSource = withContext(Dispatchers.IO) {
         val candidates = ArrayList<Triple<String, String, String>>() // (serverName, langCode, url)
         val seenUrls = HashSet<String>()
@@ -442,7 +486,6 @@ class DoramasiaApi(private val prefs: Prefs) {
             }
         }
 
-        // Resolve episodeId if needed
         val targetId = if (isMovie) {
             mediaId
         } else {
@@ -462,8 +505,12 @@ class DoramasiaApi(private val prefs: Prefs) {
             }
         }
 
-        // Doramasia rotates 3 links per request; query up to 2 times quickly if needed to expose Mixdrop/StreamTape
-        for (attempt in 0 until 2) {
+        // Doramasia rotates 3 links per request; retry up to 3 times to discover Mixdrop/Ok/Streamwish
+        for (attempt in 0 until 3) {
+            onStatus?.invoke(
+                if (attempt == 0) "Consultando enlaces en Doramasia…"
+                else "Buscando servidores alternos (intento ${attempt + 1}/3)…"
+            )
             try {
                 val q = if (isMovie) {
                     """query(${'$'}id: ID!) { getMovieLinks(id: ${'$'}id, app: "$APP_ID") { links_online { lang link server is_recommended } } }"""
@@ -474,14 +521,10 @@ class DoramasiaApi(private val prefs: Prefs) {
                 val key = if (isMovie) "getMovieLinks" else "getEpisodeLinks"
                 collectLinks(data.optJSONObject(key)?.optJSONArray("links_online"))
             } catch (e: Exception) {
-                if (candidates.isEmpty() && attempt == 1) throw e
+                if (candidates.isEmpty() && attempt == 2) throw e
             }
-            if (candidates.any { it.first in SUPPORTED_SERVERS }) {
-                if (attempt == 0 && candidates.none { it.first == "Mixdrop" }) {
-                    continue
-                }
-                break
-            }
+            if (candidates.any { it.first == "Mixdrop" || it.first == "Ok" }) break
+            if (attempt >= 1 && candidates.any { it.first in SUPPORTED_SERVERS }) break
         }
 
         val order = serverOrder(overrideServer)
@@ -502,6 +545,7 @@ class DoramasiaApi(private val prefs: Prefs) {
                 failures.add("$srvName: tiempo agotado")
                 continue
             }
+            onStatus?.invoke("Probando $srvName (${langLabelFromCode(langCode)})…")
             try {
                 return@withContext VideoResolvers.resolveServer(
                     srvName,
@@ -544,7 +588,6 @@ class DoramasiaApi(private val prefs: Prefs) {
                 } ?: items.firstOrNull { !it.backdrop.isNullOrBlank() || it.poster.isNotBlank() }
                 if (pick != null) {
                     usedIds.add(pick.id)
-                    // Use landscape w500 backdrop if present for crisp wide genre cards, else poster
                     val cover = pick.backdrop?.replace("/w1280/", "/w500/") ?: pick.poster
                     if (cover.isNotBlank()) chosen[slug] = cover
                 }
@@ -560,10 +603,13 @@ class DoramasiaApi(private val prefs: Prefs) {
         private const val TMDB_POSTER = "https://image.tmdb.org/t/p/w342"
         private const val TMDB_BACKDROP = "https://image.tmdb.org/t/p/w1280"
         private const val TMDB_STILL = "https://image.tmdb.org/t/p/w500"
-        private const val RESOLVE_BUDGET_MS = 18_000L
+        private const val RESOLVE_BUDGET_MS = 22_000L
 
         private val SERVER_CODE_MAP = mapOf(
             "3889" to "Mixdrop",
+            "1113" to "Ok",
+            "38585" to "Streamwish",
+            "576857" to "VidHide",
             "1230" to "Voe",
             "8309" to "StreamTape",
             "1234" to "MP4Upload",
@@ -571,21 +617,23 @@ class DoramasiaApi(private val prefs: Prefs) {
             "4721" to "Primeload",
             "7286" to "Dood",
             "958695" to "Filemoon",
-            "1113" to "Ok",
-            "38585" to "Streamwish",
-            "576857" to "VidHide",
             "453634" to "Mega"
         )
 
         private val SERVER_KEYS = mapOf(
             "mixdrop" to "Mixdrop",
+            "ok" to "Ok",
+            "streamwish" to "Streamwish",
+            "vidhide" to "VidHide",
             "voe" to "Voe",
             "streamtape" to "StreamTape",
             "mp4upload" to "MP4Upload",
             "uqload" to "Uqload"
         )
 
-        private val DEFAULT_SERVER_ORDER = listOf("Mixdrop", "Voe", "StreamTape", "Uqload", "MP4Upload")
+        private val DEFAULT_SERVER_ORDER = listOf(
+            "Mixdrop", "Ok", "Streamwish", "VidHide", "Voe", "StreamTape", "Uqload", "MP4Upload"
+        )
         private val SUPPORTED_SERVERS = DEFAULT_SERVER_ORDER.toSet()
 
         // 12 verified genres in a 4x3 grid matching KuroTV (note: Doramasia slug for Historia is 'history')

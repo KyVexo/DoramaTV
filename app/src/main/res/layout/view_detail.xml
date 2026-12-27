@@ -175,6 +175,23 @@
                             android:textStyle="bold" />
 
                         <TextView
+                            android:id="@+id/btnDetailFav"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="10dp"
+                            android:background="@drawable/bg_btn_secondary"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:paddingStart="14dp"
+                            android:paddingTop="8dp"
+                            android:paddingEnd="14dp"
+                            android:paddingBottom="8dp"
+                            android:text="+ Mi Lista"
+                            android:textColor="@color/white"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
                             android:id="@+id/btnDetailBack"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -252,5 +269,32 @@
             android:paddingTop="4dp"
             android:paddingEnd="28dp"
             android:scrollbars="none" />
+
+        <!-- Phase 3: Recomendados shelf -->
+        <TextView
+            android:id="@+id/detailSimilarHeader"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:layout_marginBottom="8dp"
+            android:paddingStart="82dp"
+            android:text="Recomendados"
+            android:textColor="@color/white"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/detailSimilarRecycler"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:nestedScrollingEnabled="false"
+            android:paddingStart="82dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="28dp"
+            android:scrollbars="none"
+            android:visibility="gone" />
     </LinearLayout>
 </androidx.core.widget.NestedScrollView>

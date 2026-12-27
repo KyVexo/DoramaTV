@@ -20,6 +20,10 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_LOW_RAM, false)
         set(value) = sp.edit().putBoolean(KEY_LOW_RAM, value).apply()
 
+    var lowRamAutoChecked: Boolean
+        get() = sp.getBoolean(KEY_LOW_RAM_AUTO, false)
+        set(value) = sp.edit().putBoolean(KEY_LOW_RAM_AUTO, value).apply()
+
     var cacheMb: Int
         get() = sp.getInt(KEY_CACHE_MB, 25)
         set(value) = sp.edit().putInt(KEY_CACHE_MB, value).apply()
@@ -43,6 +47,9 @@ class Prefs(context: Context) {
     }
 
     fun serverDisplayName(): String = when (servidor) {
+        "ok" -> "Ok.ru (MP4)"
+        "streamwish" -> "Streamwish (HLS)"
+        "vidhide" -> "VidHide (HLS)"
         "voe" -> "Voe (720p · H.264 HLS)"
         "streamtape" -> "StreamTape (MP4)"
         "mp4upload" -> "MP4Upload (AV1 · MP4)"
@@ -51,6 +58,9 @@ class Prefs(context: Context) {
     }
 
     fun serverShortName(): String = when (servidor) {
+        "ok" -> "Ok"
+        "streamwish" -> "Streamwish"
+        "vidhide" -> "VidHide"
         "voe" -> "Voe"
         "streamtape" -> "StreamTape"
         "mp4upload" -> "MP4Upload"
@@ -66,7 +76,7 @@ class Prefs(context: Context) {
     }
 
     fun cycleServidor(): String {
-        val order = listOf("mixdrop", "voe", "streamtape", "mp4upload", "uqload")
+        val order = listOf("mixdrop", "ok", "streamwish", "vidhide", "voe", "streamtape", "uqload", "mp4upload")
         val next = order[(order.indexOf(servidor) + 1) % order.size]
         servidor = next
         return next
@@ -79,6 +89,9 @@ class Prefs(context: Context) {
         return next
     }
 
+    // ------------------------------------------------------------------
+    // Continue Watching & Per-Episode Progress
+    // ------------------------------------------------------------------
     fun getContinueWatching(): List<WatchProgress> {
         val raw = sp.getString(KEY_CONTINUE, null) ?: return emptyList()
         return try {
@@ -109,24 +122,14 @@ class Prefs(context: Context) {
         }
     }
 
-    data class EpisodeWatchState(
-        val positionMs: Long,
-        val durationMs: Long,
-        val watched: Boolean
-    ) {
-        val percent: Int
-            get() = when {
-                watched -> 100
-                durationMs > 0L -> ((positionMs * 100L) / durationMs).toInt().coerceIn(0, 100)
-                else -> 0
-            }
+    fun removeFromContinueWatching(slug: String) {
+        val remaining = getContinueWatching().filterNot { it.slug == slug }
+        persistContinueList(remaining)
     }
 
-    fun saveWatchProgress(entry: WatchProgress) {
-        val current = getContinueWatching().filterNot { it.slug == entry.slug }.toMutableList()
-        current.add(0, entry)
+    private fun persistContinueList(list: List<WatchProgress>) {
         val arr = JSONArray()
-        current.take(15).forEach { p ->
+        list.take(15).forEach { p ->
             arr.put(
                 JSONObject().apply {
                     put("id", p.id)
@@ -145,6 +148,28 @@ class Prefs(context: Context) {
             )
         }
         sp.edit().putString(KEY_CONTINUE, arr.toString()).apply()
+    }
+
+    data class EpisodeWatchState(
+        val positionMs: Long,
+        val durationMs: Long,
+        val watched: Boolean
+    ) {
+        val percent: Int
+            get() = when {
+                watched -> 100
+                durationMs > 0L -> ((positionMs * 100L) / durationMs).toInt().coerceIn(0, 100)
+                else -> 0
+            }
+    }
+
+    fun getLastContinueForSlug(slug: String): WatchProgress? =
+        getContinueWatching().firstOrNull { it.slug == slug }
+
+    fun saveWatchProgress(entry: WatchProgress) {
+        val current = getContinueWatching().filterNot { it.slug == entry.slug }.toMutableList()
+        current.add(0, entry)
+        persistContinueList(current)
         saveEpisodeProgress(entry.slug, entry.seasonNumber, entry.episodeNumber, entry.positionMs, entry.durationMs)
     }
 
@@ -186,6 +211,30 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_EPISODES, map.toString()).apply()
     }
 
+    fun toggleEpisodeWatched(slug: String, seasonNumber: Int, episodeNumber: Int): Boolean {
+        val map = loadEpisodesJson()
+        val key = episodeKey(slug, seasonNumber, episodeNumber)
+        val prev = map.optJSONObject(key)
+        val nowWatched = !(prev?.optBoolean("w", false) ?: false)
+        if (nowWatched) {
+            val dur = prev?.optLong("dur", 0L) ?: 0L
+            map.put(
+                key,
+                JSONObject().apply {
+                    put("pos", dur)
+                    put("dur", dur)
+                    put("w", true)
+                    put("t", System.currentTimeMillis())
+                }
+            )
+            trimEpisodesJson(map)
+        } else {
+            map.remove(key)
+        }
+        sp.edit().putString(KEY_EPISODES, map.toString()).apply()
+        return nowWatched
+    }
+
     fun getEpisodeProgress(slug: String, seasonNumber: Int, episodeNumber: Int): EpisodeWatchState? {
         val obj = loadEpisodesJson().optJSONObject(episodeKey(slug, seasonNumber, episodeNumber)) ?: return null
         return EpisodeWatchState(
@@ -209,11 +258,7 @@ class Prefs(context: Context) {
 
     private fun loadEpisodesJson(): JSONObject {
         val raw = sp.getString(KEY_EPISODES, null) ?: return JSONObject()
-        return try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            JSONObject()
-        }
+        return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
     }
 
     private fun trimEpisodesJson(map: JSONObject) {
@@ -225,10 +270,100 @@ class Prefs(context: Context) {
             keys.add(k to (map.optJSONObject(k)?.optLong("t", 0L) ?: 0L))
         }
         keys.sortBy { it.second }
-        val toDrop = keys.size - MAX_EPISODE_ENTRIES
-        for (i in 0 until toDrop) map.remove(keys[i].first)
+        for (i in 0 until (keys.size - MAX_EPISODE_ENTRIES)) map.remove(keys[i].first)
     }
 
+    // ------------------------------------------------------------------
+    // Phase 2: Local Favorites ("Mi Lista")
+    // ------------------------------------------------------------------
+    fun getFavorites(): List<MediaItem> {
+        val raw = sp.getString(KEY_FAVORITES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<MediaItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    MediaItem(
+                        id = o.optString("id"),
+                        slug = o.optString("slug"),
+                        title = o.optString("title"),
+                        originalTitle = o.optString("orig"),
+                        isMovie = o.optBoolean("isMovie", false),
+                        poster = o.optString("poster"),
+                        backdrop = o.optString("backdrop").takeIf { it.isNotEmpty() },
+                        overview = o.optString("overview"),
+                        year = o.optString("year"),
+                        country = o.optString("country"),
+                        badge = o.optString("badge").takeIf { it.isNotEmpty() }
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun isFavorite(slug: String): Boolean = getFavorites().any { it.slug == slug }
+
+    fun toggleFavorite(item: MediaItem): Boolean {
+        val list = getFavorites().toMutableList()
+        val existingIdx = list.indexOfFirst { it.slug == item.slug }
+        val added = if (existingIdx >= 0) {
+            list.removeAt(existingIdx)
+            false
+        } else {
+            list.add(0, item)
+            true
+        }
+        val arr = JSONArray()
+        list.take(MAX_FAVORITES).forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("slug", m.slug)
+                    put("title", m.title)
+                    put("orig", m.originalTitle)
+                    put("isMovie", m.isMovie)
+                    put("poster", m.poster)
+                    put("backdrop", m.backdrop ?: "")
+                    put("overview", m.overview)
+                    put("year", m.year)
+                    put("country", m.country)
+                    put("badge", m.badge ?: "")
+                }
+            )
+        }
+        sp.edit().putString(KEY_FAVORITES, arr.toString()).apply()
+        return added
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2: Search History (last 6 queries)
+    // ------------------------------------------------------------------
+    fun getSearchHistory(): List<String> {
+        val raw = sp.getString(KEY_SEARCH_HISTORY, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun addSearchHistory(query: String) {
+        val q = query.trim().uppercase()
+        if (q.length < 2) return
+        val next = (listOf(q) + getSearchHistory().filterNot { it.equals(q, ignoreCase = true) }).take(6)
+        val arr = JSONArray()
+        next.forEach { arr.put(it) }
+        sp.edit().putString(KEY_SEARCH_HISTORY, arr.toString()).apply()
+    }
+
+    // ------------------------------------------------------------------
+    // Genre Covers Cache
+    // ------------------------------------------------------------------
     fun getGenreCovers(): Map<String, String> {
         val raw = sp.getString(KEY_GENRE_COVERS, null) ?: return emptyMap()
         return try {
@@ -256,11 +391,15 @@ class Prefs(context: Context) {
         private const val KEY_IDIOMA = "idioma"
         private const val KEY_SERVIDOR = "servidor"
         private const val KEY_LOW_RAM = "low_ram"
+        private const val KEY_LOW_RAM_AUTO = "low_ram_auto_checked"
         private const val KEY_CACHE_MB = "cache_mb"
         private const val KEY_CONTINUE = "continue_watching"
         private const val KEY_EPISODES = "episode_progress"
         private const val KEY_GENRE_COVERS = "genre_covers"
+        private const val KEY_FAVORITES = "favorites"
+        private const val KEY_SEARCH_HISTORY = "search_history"
         private const val WATCHED_THRESHOLD_PCT = 90
         private const val MAX_EPISODE_ENTRIES = 500
+        private const val MAX_FAVORITES = 60
     }
 }

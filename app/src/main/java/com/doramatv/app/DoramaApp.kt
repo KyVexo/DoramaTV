@@ -1,6 +1,8 @@
 package com.doramatv.app
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import com.doramatv.app.data.DoramasiaApi
 import com.doramatv.app.data.Prefs
 import com.doramatv.app.util.ImageLoader
@@ -18,6 +20,19 @@ class DoramaApp : Application() {
         super.onCreate()
         instance = this
         prefs = Prefs(this)
+
+        // Phase 4: Auto-enable ultra-light mode once on low-RAM TV Boxes (<= 1.6 GB RAM)
+        if (!prefs.lowRamAutoChecked) {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                val isLow = am.isLowRamDevice || mi.totalMem in 1L..(1_650L * 1024L * 1024L)
+                if (isLow) prefs.lowRamMode = true
+            }
+            prefs.lowRamAutoChecked = true
+        }
+
         api = DoramasiaApi(prefs)
         imageLoader = ImageLoader(this, prefs)
     }

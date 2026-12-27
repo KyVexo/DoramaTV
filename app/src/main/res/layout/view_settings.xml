@@ -200,6 +200,51 @@
                 android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
+        <LinearLayout
+            android:id="@+id/rowClearCache"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_row_focus"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="16dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Limpiar caché ahora"
+                    android:textColor="@color/white"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/subClearCache"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Libera RAM y portadas guardadas en disco"
+                    android:textColor="@color/tv_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/valClearCache"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="0 MB"
+                android:textColor="@color/tv_warn"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Right Detail & Server Status Panel -->
@@ -253,7 +298,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
-            android:text="Resolvers nativos integrados"
+            android:text="Resolvers nativos integrados (sin WebView)"
             android:textColor="@color/white"
             android:textSize="13sp"
             android:textStyle="bold" />
@@ -262,7 +307,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:lineSpacingMultiplier="1.45"
-            android:text="● Mixdrop — MP4 directo (verificado)\n● Voe — 720p H.264 HLS\n● StreamTape / Uqload — MP4 respaldo\n● MP4Upload — AV1 TVs nuevas"
+            android:text="● Mixdrop — MP4 directo (verificado)\n● Ok.ru / Streamwish / VidHide — MP4 / HLS\n● Voe — 720p H.264 HLS\n● StreamTape / Uqload / MP4Upload"
             android:textColor="@color/tv_ok"
             android:textSize="12sp" />
     </LinearLayout>

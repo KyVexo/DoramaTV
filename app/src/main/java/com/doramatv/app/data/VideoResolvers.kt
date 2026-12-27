@@ -8,6 +8,8 @@ import java.net.URL
  * Pure Kotlin stream resolvers for Doramasia hosts (zero WebView / zero JS engine):
  * - Local JWT decoder for embedshortener.co/e/<JWT>
  * - Mixdrop (eval packer -> MDCore.wurl MP4, verified live HTTP 206)
+ * - Ok.ru (data-options JSON -> MP4 by quality)
+ * - Streamwish / VidHide (eval packer -> HLS m3u8)
  * - Voe (rot13/junk/base64/char-3/reverse/base64 -> HLS)
  * - StreamTape (robotlink/ideoolink concat -> MP4)
  * - MP4Upload (progressive MP4)
@@ -48,6 +50,9 @@ object VideoResolvers {
         val embedUrl = decodeEmbedShortener(rawEmbedUrl)
         return when (server) {
             "Mixdrop" -> fromMixdrop(embedUrl, language)
+            "Ok" -> fromOkRu(embedUrl, language)
+            "Streamwish" -> fromPackedHls("Streamwish", embedUrl, language)
+            "VidHide" -> fromPackedHls("VidHide", embedUrl, language)
             "Voe" -> fromVoe(embedUrl, language)
             "StreamTape" -> fromStreamTape(embedUrl, language)
             "MP4Upload" -> fromMp4Upload(embedUrl, language)
@@ -85,7 +90,6 @@ object VideoResolvers {
         return res
     }
 
-    // 1. Mixdrop: Dean Edwards eval(function(p,a,c,k,e,d)...) unpacker -> MDCore.wurl MP4
     private fun baseEncode(value: Int, radix: Int): String {
         if (radix <= 1) return value.toString()
         if (value == 0) return "0"
@@ -121,6 +125,7 @@ object VideoResolvers {
         return payload
     }
 
+    // 1. Mixdrop: Dean Edwards unpacker -> MDCore.wurl MP4
     private fun fromMixdrop(embedUrl: String, language: String): StreamSource {
         val res = HttpClient.get(
             embedUrl,
@@ -149,7 +154,79 @@ object VideoResolvers {
         )
     }
 
-    // 2. Voe: rot13 -> strip junk -> base64 -> char-3 -> reverse -> base64 -> JSON.source
+    // 2. Ok.ru: data-options JSON -> flashvars.metadata -> videos[] MP4
+    private fun fromOkRu(embedUrl: String, language: String): StreamSource {
+        val normalized = embedUrl
+            .replace("/video/", "/videoembed/")
+            .replace("http://", "https://")
+        val res = HttpClient.get(
+            normalized,
+            headers = mapOf("User-Agent" to HttpClient.BROWSER_UA, "Referer" to "https://ok.ru/")
+        )
+        if (!res.isOk) throw RuntimeException("ok.ru HTTP ${res.status}")
+        val optMatch = Regex("""data-options="([^"]+)"""").find(res.body)
+            ?: throw RuntimeException("ok.ru: sin data-options")
+        val optionsJson = JSONObject(decodeHtml(optMatch.groupValues[1]))
+        val metaRaw = optionsJson.optJSONObject("flashvars")?.optString("metadata", "").orEmpty()
+        if (metaRaw.isEmpty()) throw RuntimeException("ok.ru: sin metadata")
+        val meta = JSONObject(metaRaw)
+        val videos = meta.optJSONArray("videos") ?: throw RuntimeException("ok.ru: sin videos")
+        // Prefer 720p/480p H.264 for TV compatibility
+        val pref = listOf("hd", "sd", "low", "full", "lowest", "mobile")
+        var bestUrl = ""
+        var bestRank = 99
+        for (i in 0 until videos.length()) {
+            val v = videos.optJSONObject(i) ?: continue
+            val name = v.optString("name", "").lowercase()
+            val url = v.optString("url", "")
+            if (url.isBlank()) continue
+            val rank = pref.indexOf(name).let { if (it == -1) 50 else it }
+            if (rank < bestRank) {
+                bestRank = rank
+                bestUrl = url
+            }
+        }
+        if (bestUrl.isEmpty()) throw RuntimeException("ok.ru: sin enlace")
+        val headers = mapOf("User-Agent" to HttpClient.BROWSER_UA, "Referer" to "https://ok.ru/")
+        return StreamSource(
+            url = bestUrl,
+            mimeType = "video/mp4",
+            headers = headers,
+            serverName = "Ok",
+            language = language
+        )
+    }
+
+    // 3. Streamwish / VidHide: packed JS -> HLS (.m3u8)
+    private fun fromPackedHls(serverName: String, embedUrl: String, language: String): StreamSource {
+        val res = HttpClient.get(
+            embedUrl,
+            headers = mapOf("User-Agent" to HttpClient.BROWSER_UA, "Referer" to "$BASE/")
+        )
+        if (!res.isOk) throw RuntimeException("$serverName HTTP ${res.status}")
+        val unpacked = unpackPacker(res.body) ?: res.body
+        val match = Regex("""["']?(?:hls[234]?|file|src)["']?\s*[:=]\s*["'](https?://[^"']+\.m3u8[^"']*)["']""", RegexOption.IGNORE_CASE)
+            .find(unpacked)
+            ?: Regex("""sources\s*:\s*\[\s*\{[^}]*["']file["']\s*:\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(unpacked)
+            ?: throw RuntimeException("$serverName: sin HLS")
+        val hlsUrl = decodeHtml(decodeEscapes(match.groupValues[1]))
+        val origin = Regex("""^https?://[^/#?]+""").find(res.finalUrl)?.value ?: embedUrl
+        val headers = mapOf("User-Agent" to HttpClient.BROWSER_UA, "Referer" to "$origin/")
+        val check = HttpClient.get(hlsUrl, headers = headers, timeoutMs = 8_000)
+        if (!check.isOk || !check.body.contains("#EXTM3U")) {
+            throw RuntimeException("$serverName: playlist inválida")
+        }
+        return StreamSource(
+            url = hlsUrl,
+            mimeType = "application/vnd.apple.mpegurl",
+            headers = headers,
+            serverName = serverName,
+            language = language
+        )
+    }
+
+    // 4. Voe: rot13 -> strip junk -> base64 -> char-3 -> reverse -> base64 -> JSON.source
     private fun voeDecode(packed: String): JSONObject {
         val rot13 = buildString(packed.length) {
             for (c in packed) {
@@ -213,7 +290,7 @@ object VideoResolvers {
         throw RuntimeException("voe: sin fuente")
     }
 
-    // 3. StreamTape: robotlink / ideoolink JS concat
+    // 5. StreamTape: robotlink / ideoolink JS concat
     private fun fromStreamTape(embedUrl: String, language: String): StreamSource {
         val res = HttpClient.get(
             embedUrl,
@@ -254,7 +331,7 @@ object VideoResolvers {
         throw lastErr ?: RuntimeException("streamtape: sin enlace válido")
     }
 
-    // 4. MP4Upload: progressive MP4
+    // 6. MP4Upload: progressive MP4
     private fun fromMp4Upload(embedUrl: String, language: String): StreamSource {
         val res = HttpClient.get(embedUrl, headers = mapOf("User-Agent" to HttpClient.BROWSER_UA))
         if (!res.isOk) throw RuntimeException("mp4upload HTTP ${res.status}")
@@ -279,7 +356,7 @@ object VideoResolvers {
         )
     }
 
-    // 5. Uqload: progressive MP4
+    // 7. Uqload: progressive MP4
     private fun fromUqload(embedUrl: String, language: String): StreamSource {
         val res = HttpClient.get(
             embedUrl,

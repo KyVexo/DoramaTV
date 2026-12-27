@@ -38,11 +38,23 @@ class PosterAdapter(
     private val onClick: (MediaItem) -> Unit
 ) : RecyclerView.Adapter<PosterAdapter.VH>() {
 
-    private var items: List<MediaItem> = emptyList()
+    private val items = ArrayList<MediaItem>()
 
     fun submit(list: List<MediaItem>) {
-        items = list
+        items.clear()
+        items.addAll(list)
         notifyDataSetChanged()
+    }
+
+    fun appendItems(more: List<MediaItem>): Int {
+        if (more.isEmpty()) return 0
+        val existing = items.map { "${it.isMovie}_${it.id}" }.toHashSet()
+        val fresh = more.filter { existing.add("${it.isMovie}_${it.id}") }
+        if (fresh.isEmpty()) return 0
+        val start = items.size
+        items.addAll(fresh)
+        notifyItemRangeInserted(start, fresh.size)
+        return fresh.size
     }
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -100,6 +112,7 @@ class WideCardAdapter(
     private val imageLoader: ImageLoader,
     private val prefs: Prefs,
     private val progressMap: Map<String, Int> = emptyMap(),
+    private val onLongClick: ((MediaItem) -> Unit)? = null,
     private val onClick: (MediaItem) -> Unit
 ) : RecyclerView.Adapter<WideCardAdapter.VH>() {
 
@@ -143,6 +156,12 @@ class WideCardAdapter(
         imageLoader.load(item.backdrop ?: item.poster, holder.image, 440, 250)
         applyTvFocusScale(holder.itemView, prefs.lowRamMode)
         holder.itemView.setOnClickListener { onClick(item) }
+        holder.itemView.setOnLongClickListener {
+            if (onLongClick != null) {
+                onLongClick.invoke(item)
+                true
+            } else false
+        }
     }
 
     override fun getItemCount(): Int = items.size
@@ -152,6 +171,7 @@ class EpisodeAdapter(
     private val imageLoader: ImageLoader,
     private val prefs: Prefs,
     private val seriesSlug: String,
+    private val onLongClick: ((EpisodeItem) -> Unit)? = null,
     private val onClick: (EpisodeItem) -> Unit
 ) : RecyclerView.Adapter<EpisodeAdapter.VH>() {
 
@@ -195,6 +215,13 @@ class EpisodeAdapter(
         imageLoader.load(ep.stillUrl, holder.still, 400, 225)
         applyTvFocusScale(holder.itemView, prefs.lowRamMode, 1.035f)
         holder.itemView.setOnClickListener { onClick(ep) }
+        holder.itemView.setOnLongClickListener {
+            if (onLongClick != null) {
+                onLongClick.invoke(ep)
+                notifyItemChanged(holder.bindingAdapterPosition)
+                true
+            } else false
+        }
     }
 
     override fun getItemCount(): Int = items.size
@@ -247,7 +274,6 @@ class GenreAdapter(
         val g = genres[position]
         val coverUrl = coverUrls[g.slug]
 
-        // Colored mood fallback while image loads + dark bottom scrim for crisp TV legibility (exact KuroTV style)
         val fallbackGrad = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(g.startColor, g.endColor)
