@@ -1,13 +1,18 @@
 package com.doramatv.app.ui
 
+import android.content.ContentValues
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import java.io.File
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -178,6 +183,9 @@ class MainActivity : AppCompatActivity() {
         })
 
         navigate(Screen.HOME)
+
+        // Block 1: Reclaim ~2.5 MB on TV Box by removing old downloaded update APKs
+        AppUpdater.cleanupOldApks(this)
 
         // Silent auto-check at most once every 12 hours
         val now = System.currentTimeMillis()
@@ -518,6 +526,7 @@ class MainActivity : AppCompatActivity() {
         val btnLang = root.findViewById<TextView>(R.id.btnDetailLang)
         val btnFav = root.findViewById<TextView>(R.id.btnDetailFav)
         val btnBack = root.findViewById<TextView>(R.id.btnDetailBack)
+        val btnMarkSeason = root.findViewById<TextView>(R.id.btnDetailMarkSeason)
         val seasonsBox = root.findViewById<LinearLayout>(R.id.detailSeasonsContainer)
         val status = root.findViewById<TextView>(R.id.detailStatus)
         val epRecycler = root.findViewById<RecyclerView>(R.id.detailEpisodesRecycler)
@@ -607,6 +616,30 @@ class MainActivity : AppCompatActivity() {
             }
             epRecycler.adapter = adapter
             adapter.submit(episodes)
+
+            // Block 4: Toggle entire active season watched/unwatched
+            if (!detail.isMovie && episodes.isNotEmpty()) {
+                val epNums = episodes.map { it.episodeNumber }
+                val seasonNum = episodes.first().seasonNumber
+                fun refreshMarkSeasonBtn() {
+                    val allDone = app.prefs.areAllEpisodesWatched(detail.slug, seasonNum, epNums)
+                    btnMarkSeason.text = if (allDone) "↺ Desmarcar T$seasonNum" else "✓ Marcar T$seasonNum vista"
+                    btnMarkSeason.setTextColor(
+                        ContextCompat.getColor(this, if (allDone) R.color.tv_ok else R.color.tv_highlight)
+                    )
+                }
+                btnMarkSeason.visibility = View.VISIBLE
+                refreshMarkSeasonBtn()
+                btnMarkSeason.setOnClickListener {
+                    val allDone = app.prefs.areAllEpisodesWatched(detail.slug, seasonNum, epNums)
+                    app.prefs.markSeasonWatched(detail.slug, seasonNum, epNums, watched = !allDone)
+                    adapter.notifyDataSetChanged()
+                    refreshMarkSeasonBtn()
+                    showToast(if (!allDone) "Temporada $seasonNum marcada como vista" else "Temporada $seasonNum desmarcada")
+                }
+            } else {
+                btnMarkSeason.visibility = View.GONE
+            }
 
             // Phase 2: Smart "Continuar T·Cap" button
             val last = app.prefs.getLastContinueForSlug(detail.slug)
@@ -1054,6 +1087,8 @@ class MainActivity : AppCompatActivity() {
         val rowCache = root.findViewById<View>(R.id.rowCache)
         val rowClearCache = root.findViewById<View>(R.id.rowClearCache)
         val rowCheckUpdate = root.findViewById<View>(R.id.rowCheckUpdate)
+        val rowExportBackup = root.findViewById<View>(R.id.rowExportBackup)
+        val rowImportBackup = root.findViewById<View>(R.id.rowImportBackup)
         val valIdioma = root.findViewById<TextView>(R.id.valIdioma)
         val valServidor = root.findViewById<TextView>(R.id.valServidor)
         val valLowRam = root.findViewById<TextView>(R.id.valLowRam)
@@ -1098,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
         bindDetailOnFocus(
             rowServidor,
             "Servidor preferido",
-            "Prioriza Mixdrop, Ok.ru, Streamwish y VidHide (nativos sin WebView). Si falla o la TV no soporta su códec, salta automáticamente al siguiente."
+            "Prioriza Mixdrop, Ok.ru, Streamwish y VidHide (nativos sin WebView). Además recuerda el último servidor estable para ahorrar espera al cambiar de capítulo."
         )
         bindDetailOnFocus(
             rowLowRam,
@@ -1118,7 +1153,17 @@ class MainActivity : AppCompatActivity() {
         bindDetailOnFocus(
             rowCheckUpdate,
             "Buscar actualizaciones",
-            "Consulta la última versión firmada en el repositorio público KyVexo/DoramaTV y descarga el APK directamente en la TV."
+            "Consulta la última versión firmada en el repositorio público KyVexo/DoramaTV y valida la integridad del APK antes de instalarlo."
+        )
+        bindDetailOnFocus(
+            rowExportBackup,
+            "Exportar respaldo",
+            "Guarda Mi Lista, progreso de episodios, historial de búsqueda y preferencias en doramatv-backup.json dentro de Descargas/DoramaTV."
+        )
+        bindDetailOnFocus(
+            rowImportBackup,
+            "Restaurar respaldo",
+            "Lee doramatv-backup.json desde Descargas/DoramaTV (o carpeta de la app) y restaura tus datos sin necesidad de cuentas ni servidor."
         )
 
         rowIdioma.setOnClickListener { app.prefs.cycleIdioma(); refresh() }
@@ -1142,9 +1187,104 @@ class MainActivity : AppCompatActivity() {
         rowCheckUpdate.setOnClickListener {
             checkForUpdates(manual = true)
         }
+        rowExportBackup.setOnClickListener {
+            exportBackupFile()
+        }
+        rowImportBackup.setOnClickListener {
+            importBackupFile()
+            homeRowsCache = null
+            refresh()
+        }
 
         refresh()
         rowIdioma.requestFocus()
+    }
+
+    private fun backupAppFile(): File {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "doramatv-backup.json")
+    }
+
+    private fun exportBackupFile() {
+        try {
+            val payload = app.prefs.exportBackupJson()
+            val localFile = backupAppFile()
+            localFile.writeText(payload, Charsets.UTF_8)
+
+            var label = localFile.name
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val resolver = contentResolver
+                    // Remove existing entry with same display name so we don't accumulate (1), (2)
+                    resolver.delete(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+                        arrayOf("doramatv-backup.json", "${Environment.DIRECTORY_DOWNLOADS}/DoramaTV/")
+                    )
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, "doramatv-backup.json")
+                        put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DoramaTV")
+                    }
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        resolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                        label = "Descargas/DoramaTV/doramatv-backup.json"
+                    }
+                } catch (_: Exception) {
+                    // Fallback copy already saved in localFile
+                }
+            } else {
+                label = localFile.absolutePath
+            }
+            showToast("Respaldo guardado en $label")
+        } catch (e: Exception) {
+            showToast("Error al exportar respaldo: ${e.message ?: "error"}")
+        }
+    }
+
+    private fun importBackupFile() {
+        try {
+            var jsonText: String? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val projection = arrayOf(MediaStore.Downloads._ID)
+                    val sel = "${MediaStore.Downloads.DISPLAY_NAME}=?"
+                    contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        projection,
+                        sel,
+                        arrayOf("doramatv-backup.json"),
+                        "${MediaStore.Downloads.DATE_MODIFIED} DESC"
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val id = cursor.getLong(0)
+                            val uri = android.content.ContentUris.withAppendedId(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI, id
+                            )
+                            jsonText = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Try app-specific backup file below
+                }
+            }
+            if (jsonText.isNullOrBlank()) {
+                val localFile = backupAppFile()
+                if (localFile.exists()) {
+                    jsonText = localFile.readText(Charsets.UTF_8)
+                }
+            }
+            if (jsonText.isNullOrBlank()) {
+                showToast("No se encontró doramatv-backup.json")
+                return
+            }
+            val count = app.prefs.importBackupJson(jsonText!!)
+            showToast("Respaldo restaurado ($count registros)")
+        } catch (e: Exception) {
+            showToast("Respaldo inválido: ${e.message ?: "error"}")
+        }
     }
 
     private fun checkForUpdates(manual: Boolean) {
@@ -1210,7 +1350,11 @@ class MainActivity : AppCompatActivity() {
 
             lifecycleScope.launch {
                 try {
-                    val apkFile = AppUpdater.downloadApk(this@MainActivity, info.apkUrl) { pct ->
+                    val apkFile = AppUpdater.downloadApk(
+                        this@MainActivity,
+                        info.apkUrl,
+                        expectedSizeBytes = info.apkSizeBytes
+                    ) { pct ->
                         runOnUiThread {
                             updateProgress.progress = pct
                             updateStatus.text = "Descargando… $pct%"

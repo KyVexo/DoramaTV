@@ -3,6 +3,7 @@ package com.doramatv.app.ui
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -31,6 +32,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.doramatv.app.DoramaApp
 import com.doramatv.app.R
+import com.doramatv.app.data.StreamSource
 import com.doramatv.app.data.WatchProgress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -51,10 +53,15 @@ class PlayerActivity : AppCompatActivity() {
         ServerOption("mp4upload", "MP4Upload", "AV1 · MP4")
     )
 
+    private val speedOptions = floatArrayOf(1.0f, 1.25f, 1.5f)
+    // 0=Off, 15/30/60=minutes, -1=end of episode
+    private val sleepOptions = intArrayOf(0, 15, 30, 60, -1)
+
     private lateinit var app: DoramaApp
     private lateinit var playerView: PlayerView
     private lateinit var loadingBox: LinearLayout
     private lateinit var loadingText: TextView
+    private lateinit var seekFeedbackBadge: TextView
     private lateinit var osd: FrameLayout
     private lateinit var titleView: TextView
     private lateinit var subtitleView: TextView
@@ -66,7 +73,11 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var btnPlayPause: TextView
     private lateinit var btnSeekBack: TextView
     private lateinit var btnSeekFwd: TextView
+    private lateinit var btnSkipIntro: TextView
     private lateinit var btnNext: TextView
+    private lateinit var btnQuality: TextView
+    private lateinit var btnSpeed: TextView
+    private lateinit var btnSleep: TextView
     private lateinit var btnResize: TextView
     private lateinit var btnLang: TextView
     private lateinit var btnServer: TextView
@@ -80,6 +91,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private var player: ExoPlayer? = null
     private var resolveJob: Job? = null
+    private var preResolveJob: Job? = null
+    private var preResolvedEpNum: Int = -1
+    private var preResolvedSource: StreamSource? = null
 
     private var mediaId: String = ""
     private var slug: String = ""
@@ -106,15 +120,27 @@ class PlayerActivity : AppCompatActivity() {
     private var osdVisible: Boolean = true
     private var userSeeking: Boolean = false
     private var resizeModeIndex: Int = 0
+    private var speedIndex: Int = 0
+    private var sleepIndex: Int = 0
+    private var availableHeights: List<Int> = emptyList()
+    private var selectedMaxHeight: Int = 0 // 0 = Auto
     private var nextPromptDismissed: Boolean = false
     private var nextCountdownSec: Int = 15
+    private var lastProgressSaveMs: Long = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideOsdRunnable = Runnable { setOsdVisible(false) }
+    private val hideFeedbackRunnable = Runnable { seekFeedbackBadge.visibility = View.GONE }
+    private val sleepTimerRunnable = Runnable {
+        saveProgressSnapshot(force = true)
+        player?.pause()
+        showFeedback("Temporizador finalizado")
+        finish()
+    }
     private val progressTicker = object : Runnable {
         override fun run() {
             updateProgressUi()
-            saveProgressSnapshot()
+            saveProgressSnapshot(force = false)
             checkNextEpisodePrompt()
             handler.postDelayed(this, 1_000L)
         }
@@ -148,6 +174,7 @@ class PlayerActivity : AppCompatActivity() {
         playerView = findViewById(R.id.playerView)
         loadingBox = findViewById(R.id.playerLoading)
         loadingText = findViewById(R.id.playerLoadingText)
+        seekFeedbackBadge = findViewById(R.id.seekFeedbackBadge)
         osd = findViewById(R.id.playerOsd)
         titleView = findViewById(R.id.playerTitle)
         subtitleView = findViewById(R.id.playerSubtitle)
@@ -159,7 +186,11 @@ class PlayerActivity : AppCompatActivity() {
         btnPlayPause = findViewById(R.id.btnPlayerPlayPause)
         btnSeekBack = findViewById(R.id.btnPlayerSeekBack)
         btnSeekFwd = findViewById(R.id.btnPlayerSeekFwd)
+        btnSkipIntro = findViewById(R.id.btnPlayerSkipIntro)
         btnNext = findViewById(R.id.btnPlayerNext)
+        btnQuality = findViewById(R.id.btnPlayerQuality)
+        btnSpeed = findViewById(R.id.btnPlayerSpeed)
+        btnSleep = findViewById(R.id.btnPlayerSleep)
         btnResize = findViewById(R.id.btnPlayerResize)
         btnLang = findViewById(R.id.btnPlayerLang)
         btnServer = findViewById(R.id.btnPlayerServer)
@@ -170,6 +201,13 @@ class PlayerActivity : AppCompatActivity() {
         nextEpCountdown = findViewById(R.id.nextEpCountdown)
         btnNextEpNow = findViewById(R.id.btnNextEpNow)
         btnNextEpCancel = findViewById(R.id.btnNextEpCancel)
+    }
+
+    private fun showFeedback(msg: String) {
+        seekFeedbackBadge.text = msg
+        seekFeedbackBadge.visibility = View.VISIBLE
+        handler.removeCallbacks(hideFeedbackRunnable)
+        handler.postDelayed(hideFeedbackRunnable, 1_400L)
     }
 
     private fun setupControls() {
@@ -186,16 +224,22 @@ class PlayerActivity : AppCompatActivity() {
             )
         }
         btnPlayPause.setOnClickListener { togglePlayPause(); scheduleOsdHide() }
-        btnSeekBack.setOnClickListener { seekBy(-10_000L); scheduleOsdHide() }
-        btnSeekFwd.setOnClickListener { seekBy(10_000L); scheduleOsdHide() }
+        btnSeekBack.setOnClickListener { seekBy(-10_000L, "↺ -10s"); scheduleOsdHide() }
+        btnSeekFwd.setOnClickListener { seekBy(10_000L, "+10s ↻"); scheduleOsdHide() }
+        btnSkipIntro.visibility = if (isMovie) View.GONE else View.VISIBLE
+        btnSkipIntro.setOnClickListener { seekBy(85_000L, "+85s Intro"); scheduleOsdHide() }
         btnNext.visibility = if (isMovie) View.GONE else View.VISIBLE
         btnNext.setOnClickListener { playNextEpisode() }
+        btnQuality.setOnClickListener { cycleQuality(); scheduleOsdHide() }
+        btnSpeed.setOnClickListener { cycleSpeed(); scheduleOsdHide() }
+        btnSleep.setOnClickListener { cycleSleepTimer(); scheduleOsdHide() }
         btnResize.setOnClickListener { cycleResizeMode(); scheduleOsdHide() }
         btnLang.setOnClickListener {
             setServerPickerVisible(false)
             failedServers.clear()
             currentLangOverride = app.prefs.cycleIdioma()
             updateHeaderText()
+            clearPreResolve()
             resolveAndPlay(keepPosition = true)
         }
         btnServer.setOnClickListener { setServerPickerVisible(!serverPickerVisible) }
@@ -223,6 +267,7 @@ class PlayerActivity : AppCompatActivity() {
                 val dur = p?.duration?.takeIf { it > 0L } ?: 0L
                 if (p != null && dur > 0L && sb != null) {
                     p.seekTo((dur * sb.progress) / 1000L)
+                    saveProgressSnapshot(force = true)
                 }
                 userSeeking = false
                 scheduleOsdHide()
@@ -240,17 +285,110 @@ class PlayerActivity : AppCompatActivity() {
             1 -> {
                 playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
                 btnResize.text = "Llenar"
+                showFeedback("Pantalla: Llenar")
             }
             2 -> {
                 playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 btnResize.text = "Zoom"
+                showFeedback("Pantalla: Zoom")
             }
             else -> {
                 playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 btnResize.text = "Ajustar"
+                showFeedback("Pantalla: Ajustar")
             }
         }
     }
+
+    private fun cycleSpeed() {
+        speedIndex = (speedIndex + 1) % speedOptions.size
+        val spd = speedOptions[speedIndex]
+        player?.setPlaybackSpeed(spd)
+        val label = if (spd == 1.0f) "1.0x" else if (spd == 1.25f) "1.25x" else "1.5x"
+        btnSpeed.text = label
+        showFeedback("Velocidad: $label")
+    }
+
+    private fun cycleSleepTimer() {
+        sleepIndex = (sleepIndex + 1) % sleepOptions.size
+        handler.removeCallbacks(sleepTimerRunnable)
+        when (val mins = sleepOptions[sleepIndex]) {
+            0 -> {
+                btnSleep.text = "⏱ Off"
+                btnSleep.setTextColor(ContextCompat.getColor(this, R.color.white))
+                showFeedback("Temporizador desactivado")
+            }
+            -1 -> {
+                btnSleep.text = "⏱ Fin"
+                btnSleep.setTextColor(ContextCompat.getColor(this, R.color.tv_warn))
+                showFeedback("Apagar al terminar capítulo")
+            }
+            else -> {
+                btnSleep.text = "⏱ ${mins}m"
+                btnSleep.setTextColor(ContextCompat.getColor(this, R.color.tv_warn))
+                handler.postDelayed(sleepTimerRunnable, mins * 60_000L)
+                showFeedback("Apagar en $mins min")
+            }
+        }
+    }
+
+    private fun cycleQuality() {
+        val exo = player ?: return
+        if (availableHeights.size < 2) return
+        val options = listOf(0) + availableHeights
+        val nextIdx = (options.indexOf(selectedMaxHeight) + 1) % options.size
+        selectedMaxHeight = options[nextIdx]
+        val builder = exo.trackSelectionParameters.buildUpon()
+        if (selectedMaxHeight == 0) {
+            builder.clearVideoSizeConstraints()
+            btnQuality.text = "HD: Auto"
+            showFeedback("Calidad: Automática")
+        } else {
+            builder.setMaxVideoSize(Int.MAX_VALUE, selectedMaxHeight)
+            btnQuality.text = "${selectedMaxHeight}p"
+            showFeedback("Calidad máx.: ${selectedMaxHeight}p")
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
+    private fun clearPreResolve() {
+        preResolveJob?.cancel()
+        preResolveJob = null
+        preResolvedEpNum = -1
+        preResolvedSource = null
+    }
+
+    private fun maybePreResolveNextEpisode(nextNum: Int) {
+        if (isMovie || preResolvedEpNum == nextNum || preResolveJob?.isActive == true) return
+        preResolvedEpNum = nextNum
+        val nextSlug = "$slug-${seasonNumber}x$nextNum"
+        preResolveJob = lifecycleScope.launch {
+            try {
+                val src = app.api.resolveStream(
+                    mediaId = mediaId,
+                    slug = slug,
+                    isMovie = false,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = nextNum,
+                    episodeSlug = nextSlug,
+                    overrideLang = currentLangOverride,
+                    overrideServer = currentServerOverride,
+                    excludeServers = emptySet(),
+                    onStatus = null
+                )
+                if (preResolvedEpNum == nextNum) {
+                    preResolvedSource = src
+                }
+            } catch (_: Exception) {
+                if (preResolvedEpNum == nextNum) {
+                    preResolvedSource = null
+                }
+            }
+        }
+    }
+
+    private fun serverKeyForName(name: String): String =
+        serverOptions.firstOrNull { it.name.equals(name, ignoreCase = true) }?.key ?: ""
 
     private fun findNextEpisodeNumber(): Int? {
         if (isMovie) return null
@@ -263,7 +401,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun checkNextEpisodePrompt() {
-        if (isMovie || nextPromptDismissed) return
+        if (isMovie || sleepOptions[sleepIndex] == -1) return
         val p = player ?: return
         val dur = p.duration
         val pos = p.currentPosition
@@ -271,6 +409,8 @@ class PlayerActivity : AppCompatActivity() {
         val remainingMs = dur - pos
         val nextNum = findNextEpisodeNumber() ?: return
         if (remainingMs in 1..45_000L) {
+            maybePreResolveNextEpisode(nextNum)
+            if (nextPromptDismissed) return
             if (nextEpisodeCard.visibility != View.VISIBLE) {
                 nextCountdownSec = (remainingMs / 1000L).toInt().coerceIn(5, 15)
                 nextEpTitle.text = "Siguiente: T$seasonNumber · Cap $nextNum"
@@ -292,6 +432,7 @@ class PlayerActivity : AppCompatActivity() {
         serverPickerList.removeAllViews()
         val inflater = LayoutInflater.from(this)
         val activeKey = currentServerOverride ?: app.prefs.servidor
+        val lastOkKey = app.prefs.lastWorkingServer
         var viewToFocus: View? = null
 
         for (opt in serverOptions) {
@@ -302,9 +443,14 @@ class PlayerActivity : AppCompatActivity() {
 
             val isActive = currentServerName.equals(opt.name, ignoreCase = true)
             val isPref = activeKey == opt.key
+            val isLastOk = lastOkKey == opt.key
             val hasFailed = failedServers.contains(opt.name)
 
-            nameView.text = opt.name
+            nameView.text = when {
+                isActive -> "● ${opt.name}"
+                hasFailed -> "× ${opt.name}"
+                else -> opt.name
+            }
             nameView.setTextColor(
                 ContextCompat.getColor(
                     this,
@@ -315,14 +461,29 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 )
             )
-            tagView.text = if (hasFailed) "falló en este video" else opt.tag
-            tagView.setTextColor(ContextCompat.getColor(this, if (hasFailed) R.color.tv_error else R.color.tv_muted))
+            tagView.text = when {
+                hasFailed -> "falló en este video"
+                isActive -> "reproduciendo ahora · ${opt.tag}"
+                isLastOk -> "★ último estable · ${opt.tag}"
+                else -> opt.tag
+            }
+            tagView.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    when {
+                        hasFailed -> R.color.tv_error
+                        isActive || isLastOk -> R.color.tv_ok
+                        else -> R.color.tv_muted
+                    }
+                )
+            )
             checkView.visibility = if (isActive || (currentServerName.isEmpty() && isPref)) View.VISIBLE else View.INVISIBLE
 
             row.setOnClickListener {
                 app.prefs.servidor = opt.key
                 currentServerOverride = opt.key
                 failedServers.clear()
+                clearPreResolve()
                 setServerPickerVisible(false)
                 updateHeaderText()
                 resolveAndPlay(keepPosition = true)
@@ -352,8 +513,8 @@ class PlayerActivity : AppCompatActivity() {
         val langDisplay = currentResolvedLang.ifEmpty { app.prefs.idiomaShort() }
         val srvDisplay = currentServerName.ifEmpty { app.prefs.serverShortName() }
         subtitleView.text = "$epText · $langDisplay · $srvDisplay"
-        btnLang.text = "Idioma: ${app.prefs.idiomaShort()}"
-        btnServer.text = "Srv: $srvDisplay ▾"
+        btnLang.text = app.prefs.idiomaShort()
+        btnServer.text = "$srvDisplay ▾"
     }
 
     private fun buildLoadControl(): DefaultLoadControl {
@@ -369,7 +530,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun resolveAndPlay(keepPosition: Boolean = false) {
+    private fun resolveAndPlay(keepPosition: Boolean = false, preloaded: StreamSource? = null) {
         val resumePos = if (keepPosition) {
             player?.currentPosition ?: 0L
         } else {
@@ -379,9 +540,27 @@ class PlayerActivity : AppCompatActivity() {
         fallbackInProgress = false
         networkRetryDone = false
         nextPromptDismissed = false
+        availableHeights = emptyList()
+        selectedMaxHeight = 0
+        btnQuality.visibility = View.GONE
+        btnQuality.text = "HD: Auto"
         nextEpisodeCard.visibility = View.GONE
         resolveJob?.cancel()
         releasePlayer()
+
+        if (preloaded != null) {
+            currentServerName = preloaded.serverName
+            currentResolvedLang = preloaded.language
+            lastStreamUrl = preloaded.url
+            lastStreamMime = preloaded.mimeType
+            lastStreamHeaders = preloaded.headers
+            loadingBox.visibility = View.VISIBLE
+            loadingText.text = "Iniciando ${preloaded.serverName}…"
+            updateHeaderText()
+            startExoPlayer(preloaded.url, preloaded.mimeType, preloaded.headers, resumePos)
+            return
+        }
+
         loadingBox.visibility = View.VISIBLE
         loadingText.text = getString(R.string.resolving_video)
         updateHeaderText()
@@ -440,6 +619,7 @@ class PlayerActivity : AppCompatActivity() {
             .build()
         player = exo
         playerView.player = exo
+        exo.setPlaybackSpeed(speedOptions[speedIndex])
 
         val dsFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -467,19 +647,31 @@ class PlayerActivity : AppCompatActivity() {
                     Player.STATE_READY -> {
                         loadingBox.visibility = View.GONE
                         networkRetryDone = false
+                        val key = serverKeyForName(currentServerName)
+                        if (key.isNotEmpty() && app.prefs.lastWorkingServer != key) {
+                            app.prefs.lastWorkingServer = key
+                        }
                         updateProgressUi()
                         scheduleOsdHide()
                     }
                     Player.STATE_ENDED -> {
                         app.prefs.markEpisodeWatched(slug, seasonNumber, episodeNumber)
-                        if (!isMovie && findNextEpisodeNumber() != null) playNextEpisode() else finish()
+                        saveProgressSnapshot(force = true)
+                        if (sleepOptions[sleepIndex] == -1) {
+                            showFeedback("Capítulo terminado · Cerrando")
+                            finish()
+                        } else if (!isMovie && findNextEpisodeNumber() != null) {
+                            playNextEpisode()
+                        } else {
+                            finish()
+                        }
                     }
                     else -> Unit
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                btnPlayPause.text = if (isPlaying) "⏸  Pausa" else "▶  Reanudar"
+                btnPlayPause.text = if (isPlaying) "⏸ Pausa" else "▶ Reanudar"
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -487,6 +679,7 @@ class PlayerActivity : AppCompatActivity() {
                 var hasSupportedVideo = false
                 var codecLabel = "VIDEO"
                 var height = 0
+                val heights = LinkedHashSet<Int>()
 
                 for (group in tracks.groups) {
                     if (group.type == C.TRACK_TYPE_VIDEO) {
@@ -496,12 +689,15 @@ class PlayerActivity : AppCompatActivity() {
                             val mime = fmt.sampleMimeType.orEmpty()
                             if (group.isTrackSupported(i)) {
                                 hasSupportedVideo = true
-                                height = fmt.height
-                                codecLabel = when {
-                                    mime.contains("av01") -> "AV1"
-                                    mime.contains("hevc") -> "HEVC"
-                                    mime.contains("avc") -> "H.264"
-                                    else -> "HW"
+                                if (fmt.height > 0) heights.add(fmt.height)
+                                if (fmt.height >= height) {
+                                    height = fmt.height
+                                    codecLabel = when {
+                                        mime.contains("av01") -> "AV1"
+                                        mime.contains("hevc") -> "HEVC"
+                                        mime.contains("avc") -> "H.264"
+                                        else -> "HW"
+                                    }
                                 }
                             }
                         }
@@ -518,6 +714,8 @@ class PlayerActivity : AppCompatActivity() {
                     codecBadge.text = "$codecLabel$res HW"
                     codecBadge.setTextColor(ContextCompat.getColor(this@PlayerActivity, R.color.tv_ok))
                 }
+                availableHeights = heights.sortedDescending()
+                btnQuality.visibility = if (availableHeights.size >= 2) View.VISIBLE else View.GONE
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -560,22 +758,26 @@ class PlayerActivity : AppCompatActivity() {
         p.playWhenReady = !p.playWhenReady
     }
 
-    private fun seekBy(deltaMs: Long) {
+    private fun seekBy(deltaMs: Long, label: String? = null) {
         val p = player ?: return
         val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
         p.seekTo(target)
         updateProgressUi()
+        saveProgressSnapshot(force = true)
+        if (label != null) showFeedback(label)
     }
 
     private fun playNextEpisode() {
         val nextEp = findNextEpisodeNumber() ?: return
-        saveProgressSnapshot()
+        saveProgressSnapshot(force = true)
+        val cached = if (preResolvedEpNum == nextEp) preResolvedSource else null
+        clearPreResolve()
         episodeNumber = nextEp
         episodeSlug = "$slug-${seasonNumber}x$episodeNumber"
         failedServers.clear()
         nextEpisodeCard.visibility = View.GONE
-        resolveAndPlay(keepPosition = false)
+        resolveAndPlay(keepPosition = false, preloaded = cached)
     }
 
     private fun updateProgressUi() {
@@ -588,11 +790,14 @@ class PlayerActivity : AppCompatActivity() {
         if (dur > 0L) seekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
     }
 
-    private fun saveProgressSnapshot() {
+    private fun saveProgressSnapshot(force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastProgressSaveMs < PROGRESS_SAVE_INTERVAL_MS) return
         val p = player ?: return
         val pos = p.currentPosition.coerceAtLeast(0L)
         val dur = p.duration.takeIf { it > 0L } ?: 0L
         if (pos < 5_000L) return
+        lastProgressSaveMs = now
         app.prefs.saveWatchProgress(
             WatchProgress(
                 id = mediaId,
@@ -635,24 +840,25 @@ class PlayerActivity : AppCompatActivity() {
                 nextEpisodeCard.visibility = View.GONE
                 return true
             }
-            if (!osdVisible && nextEpisodeCard.visibility != View.VISIBLE && event.keyCode in setOf(
+            if (!osdVisible && nextEpisodeCard.visibility != View.VISIBLE) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> { seekBy(-10_000L, "↺ -10s"); return true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> { seekBy(10_000L, "+10s ↻"); return true }
                     KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_ENTER,
-                    KeyEvent.KEYCODE_DPAD_LEFT,
-                    KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_DPAD_UP,
-                    KeyEvent.KEYCODE_DPAD_DOWN
-                )
-            ) {
-                setOsdVisible(true)
-                btnPlayPause.requestFocus()
-                return true
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        setOsdVisible(true)
+                        btnPlayPause.requestFocus()
+                        return true
+                    }
+                }
             }
             if (osdVisible) scheduleOsdHide()
             when (event.keyCode) {
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { togglePlayPause(); return true }
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(10_000L); return true }
-                KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-10_000L); return true }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(10_000L, "+10s ↻"); return true }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-10_000L, "↺ -10s"); return true }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -666,13 +872,14 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        saveProgressSnapshot()
+        saveProgressSnapshot(force = true)
         player?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         resolveJob?.cancel()
+        clearPreResolve()
         handler.removeCallbacksAndMessages(null)
         releasePlayer()
     }
@@ -685,6 +892,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val PROGRESS_SAVE_INTERVAL_MS = 12_000L
         const val EXTRA_ID = "id"
         const val EXTRA_SLUG = "slug"
         const val EXTRA_TITLE = "title"

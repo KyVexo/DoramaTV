@@ -101,9 +101,37 @@ object AppUpdater {
         return false
     }
 
+    fun cleanupOldApks(context: Context) {
+        try {
+            val dir = File(context.cacheDir, "updates")
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { it.delete() }
+            }
+        } catch (_: Exception) {
+            // Non-critical cache cleanup
+        }
+    }
+
+    private fun isValidApkFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 100_000L) return false
+        return try {
+            file.inputStream().use { inp ->
+                val header = ByteArray(4)
+                inp.read(header) == 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun downloadApk(
         context: Context,
         url: String,
+        expectedSizeBytes: Long = 0L,
         onProgress: (percent: Int) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -113,6 +141,7 @@ object AppUpdater {
 
         var currentUrl = url
         var conn: HttpURLConnection? = null
+        var serverTotal = -1L
         try {
             var redirects = 0
             while (true) {
@@ -137,6 +166,7 @@ object AppUpdater {
                     throw RuntimeException("HTTP $code al descargar APK")
                 }
                 val total = conn.contentLengthLong
+                serverTotal = total
                 var downloaded = 0L
                 var lastPct = -1
                 conn.inputStream.use { input ->
@@ -147,8 +177,9 @@ object AppUpdater {
                             if (read <= 0) break
                             output.write(buf, 0, read)
                             downloaded += read
-                            if (total > 0L) {
-                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                            val pctDenom = if (total > 0L) total else expectedSizeBytes
+                            if (pctDenom > 0L) {
+                                val pct = ((downloaded * 100L) / pctDenom).toInt().coerceIn(0, 100)
                                 if (pct != lastPct) {
                                     lastPct = pct
                                     onProgress(pct)
@@ -159,8 +190,26 @@ object AppUpdater {
                 }
                 break
             }
+        } catch (e: Exception) {
+            outFile.delete()
+            throw e
         } finally {
             conn?.disconnect()
+        }
+
+        val actualSize = outFile.length()
+        val expected = when {
+            serverTotal > 0L -> serverTotal
+            expectedSizeBytes > 0L -> expectedSizeBytes
+            else -> 0L
+        }
+        if (expected > 0L && actualSize != expected) {
+            outFile.delete()
+            throw RuntimeException("Descarga incompleta ($actualSize / $expected bytes)")
+        }
+        if (!isValidApkFile(outFile)) {
+            outFile.delete()
+            throw RuntimeException("El APK descargado está corrupto")
         }
         outFile
     }

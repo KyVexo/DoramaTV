@@ -8,6 +8,11 @@ class Prefs(context: Context) {
 
     private val sp = context.getSharedPreferences("doramatv_prefs", Context.MODE_PRIVATE)
 
+    @Volatile private var cachedContinue: List<WatchProgress>? = null
+    @Volatile private var cachedEpisodes: JSONObject? = null
+    @Volatile private var cachedFavorites: List<MediaItem>? = null
+    @Volatile private var cachedSearchHistory: List<String>? = null
+
     var idioma: String
         get() = sp.getString(KEY_IDIOMA, "auto") ?: "auto"
         set(value) = sp.edit().putString(KEY_IDIOMA, value).apply()
@@ -15,6 +20,10 @@ class Prefs(context: Context) {
     var servidor: String
         get() = sp.getString(KEY_SERVIDOR, "mixdrop") ?: "mixdrop"
         set(value) = sp.edit().putString(KEY_SERVIDOR, value).apply()
+
+    var lastWorkingServer: String
+        get() = sp.getString(KEY_LAST_WORKING_SERVER, "") ?: ""
+        set(value) = sp.edit().putString(KEY_LAST_WORKING_SERVER, value).apply()
 
     var lowRamMode: Boolean
         get() = sp.getBoolean(KEY_LOW_RAM, false)
@@ -90,36 +99,43 @@ class Prefs(context: Context) {
     }
 
     // ------------------------------------------------------------------
-    // Continue Watching & Per-Episode Progress
+    // Continue Watching & Per-Episode Progress (in-memory cached)
     // ------------------------------------------------------------------
     fun getContinueWatching(): List<WatchProgress> {
-        val raw = sp.getString(KEY_CONTINUE, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            val list = ArrayList<WatchProgress>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                list.add(
-                    WatchProgress(
-                        id = o.getString("id"),
-                        slug = o.getString("slug"),
-                        title = o.getString("title"),
-                        isMovie = o.optBoolean("isMovie", false),
-                        poster = o.optString("poster", ""),
-                        backdrop = o.optString("backdrop").takeIf { it.isNotEmpty() },
-                        seasonNumber = o.optInt("seasonNumber", 1),
-                        episodeNumber = o.optInt("episodeNumber", 1),
-                        episodeSlug = o.optString("episodeSlug").takeIf { it.isNotEmpty() },
-                        positionMs = o.optLong("positionMs", 0L),
-                        durationMs = o.optLong("durationMs", 0L),
-                        updatedAt = o.optLong("updatedAt", 0L)
-                    )
-                )
-            }
-            list.sortedByDescending { it.updatedAt }.take(15)
-        } catch (_: Exception) {
+        cachedContinue?.let { return it }
+        val raw = sp.getString(KEY_CONTINUE, null)
+        val loaded = if (raw == null) {
             emptyList()
+        } else {
+            try {
+                val arr = JSONArray(raw)
+                val list = ArrayList<WatchProgress>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        WatchProgress(
+                            id = o.getString("id"),
+                            slug = o.getString("slug"),
+                            title = o.getString("title"),
+                            isMovie = o.optBoolean("isMovie", false),
+                            poster = o.optString("poster", ""),
+                            backdrop = o.optString("backdrop").takeIf { it.isNotEmpty() },
+                            seasonNumber = o.optInt("seasonNumber", 1),
+                            episodeNumber = o.optInt("episodeNumber", 1),
+                            episodeSlug = o.optString("episodeSlug").takeIf { it.isNotEmpty() },
+                            positionMs = o.optLong("positionMs", 0L),
+                            durationMs = o.optLong("durationMs", 0L),
+                            updatedAt = o.optLong("updatedAt", 0L)
+                        )
+                    )
+                }
+                list.sortedByDescending { it.updatedAt }.take(15)
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
+        cachedContinue = loaded
+        return loaded
     }
 
     fun removeFromContinueWatching(slug: String) {
@@ -128,8 +144,10 @@ class Prefs(context: Context) {
     }
 
     private fun persistContinueList(list: List<WatchProgress>) {
+        val trimmed = list.take(15)
+        cachedContinue = trimmed
         val arr = JSONArray()
-        list.take(15).forEach { p ->
+        trimmed.forEach { p ->
             arr.put(
                 JSONObject().apply {
                     put("id", p.id)
@@ -211,6 +229,40 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_EPISODES, map.toString()).apply()
     }
 
+    fun areAllEpisodesWatched(slug: String, seasonNumber: Int, episodeNumbers: List<Int>): Boolean {
+        if (episodeNumbers.isEmpty()) return false
+        val map = loadEpisodesJson()
+        return episodeNumbers.all { ep ->
+            map.optJSONObject(episodeKey(slug, seasonNumber, ep))?.optBoolean("w", false) == true
+        }
+    }
+
+    fun markSeasonWatched(slug: String, seasonNumber: Int, episodeNumbers: List<Int>, watched: Boolean) {
+        if (episodeNumbers.isEmpty()) return
+        val map = loadEpisodesJson()
+        val now = System.currentTimeMillis()
+        for (ep in episodeNumbers) {
+            val key = episodeKey(slug, seasonNumber, ep)
+            if (watched) {
+                val prev = map.optJSONObject(key)
+                val dur = prev?.optLong("dur", 0L) ?: 0L
+                map.put(
+                    key,
+                    JSONObject().apply {
+                        put("pos", dur)
+                        put("dur", dur)
+                        put("w", true)
+                        put("t", now)
+                    }
+                )
+            } else {
+                map.remove(key)
+            }
+        }
+        trimEpisodesJson(map)
+        sp.edit().putString(KEY_EPISODES, map.toString()).apply()
+    }
+
     fun toggleEpisodeWatched(slug: String, seasonNumber: Int, episodeNumber: Int): Boolean {
         val map = loadEpisodesJson()
         val key = episodeKey(slug, seasonNumber, episodeNumber)
@@ -257,8 +309,15 @@ class Prefs(context: Context) {
     private fun episodeKey(slug: String, season: Int, ep: Int): String = "$slug#${season}x$ep"
 
     private fun loadEpisodesJson(): JSONObject {
-        val raw = sp.getString(KEY_EPISODES, null) ?: return JSONObject()
-        return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        cachedEpisodes?.let { return it }
+        val raw = sp.getString(KEY_EPISODES, null)
+        val obj = if (raw == null) {
+            JSONObject()
+        } else {
+            try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        }
+        cachedEpisodes = obj
+        return obj
     }
 
     private fun trimEpisodesJson(map: JSONObject) {
@@ -277,32 +336,39 @@ class Prefs(context: Context) {
     // Phase 2: Local Favorites ("Mi Lista")
     // ------------------------------------------------------------------
     fun getFavorites(): List<MediaItem> {
-        val raw = sp.getString(KEY_FAVORITES, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            val list = ArrayList<MediaItem>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                list.add(
-                    MediaItem(
-                        id = o.optString("id"),
-                        slug = o.optString("slug"),
-                        title = o.optString("title"),
-                        originalTitle = o.optString("orig"),
-                        isMovie = o.optBoolean("isMovie", false),
-                        poster = o.optString("poster"),
-                        backdrop = o.optString("backdrop").takeIf { it.isNotEmpty() },
-                        overview = o.optString("overview"),
-                        year = o.optString("year"),
-                        country = o.optString("country"),
-                        badge = o.optString("badge").takeIf { it.isNotEmpty() }
-                    )
-                )
-            }
-            list
-        } catch (_: Exception) {
+        cachedFavorites?.let { return it }
+        val raw = sp.getString(KEY_FAVORITES, null)
+        val loaded = if (raw == null) {
             emptyList()
+        } else {
+            try {
+                val arr = JSONArray(raw)
+                val list = ArrayList<MediaItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        MediaItem(
+                            id = o.optString("id"),
+                            slug = o.optString("slug"),
+                            title = o.optString("title"),
+                            originalTitle = o.optString("orig"),
+                            isMovie = o.optBoolean("isMovie", false),
+                            poster = o.optString("poster"),
+                            backdrop = o.optString("backdrop").takeIf { it.isNotEmpty() },
+                            overview = o.optString("overview"),
+                            year = o.optString("year"),
+                            country = o.optString("country"),
+                            badge = o.optString("badge").takeIf { it.isNotEmpty() }
+                        )
+                    )
+                }
+                list
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
+        cachedFavorites = loaded
+        return loaded
     }
 
     fun isFavorite(slug: String): Boolean = getFavorites().any { it.slug == slug }
@@ -317,8 +383,10 @@ class Prefs(context: Context) {
             list.add(0, item)
             true
         }
+        val trimmed = list.take(MAX_FAVORITES)
+        cachedFavorites = trimmed
         val arr = JSONArray()
-        list.take(MAX_FAVORITES).forEach { m ->
+        trimmed.forEach { m ->
             arr.put(
                 JSONObject().apply {
                     put("id", m.id)
@@ -343,19 +411,27 @@ class Prefs(context: Context) {
     // Phase 2: Search History (last 6 queries)
     // ------------------------------------------------------------------
     fun getSearchHistory(): List<String> {
-        val raw = sp.getString(KEY_SEARCH_HISTORY, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
-        } catch (_: Exception) {
+        cachedSearchHistory?.let { return it }
+        val raw = sp.getString(KEY_SEARCH_HISTORY, null)
+        val loaded = if (raw == null) {
             emptyList()
+        } else {
+            try {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
+        cachedSearchHistory = loaded
+        return loaded
     }
 
     fun addSearchHistory(query: String) {
         val q = query.trim().uppercase()
         if (q.length < 2) return
         val next = (listOf(q) + getSearchHistory().filterNot { it.equals(q, ignoreCase = true) }).take(6)
+        cachedSearchHistory = next
         val arr = JSONArray()
         next.forEach { arr.put(it) }
         sp.edit().putString(KEY_SEARCH_HISTORY, arr.toString()).apply()
@@ -387,6 +463,66 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_GENRE_COVERS, obj.toString()).apply()
     }
 
+    // ------------------------------------------------------------------
+    // Block 4: Local JSON Backup / Restore
+    // ------------------------------------------------------------------
+    fun exportBackupJson(): String {
+        val root = JSONObject().apply {
+            put("app", "DoramaTV")
+            put("version", 1)
+            put("exportedAt", System.currentTimeMillis())
+            put("idioma", idioma)
+            put("servidor", servidor)
+            put("lowRamMode", lowRamMode)
+            put("cacheMb", cacheMb)
+            put("continueWatching", sp.getString(KEY_CONTINUE, "[]"))
+            put("episodes", sp.getString(KEY_EPISODES, "{}"))
+            put("favorites", sp.getString(KEY_FAVORITES, "[]"))
+            put("searchHistory", sp.getString(KEY_SEARCH_HISTORY, "[]"))
+        }
+        return root.toString(2)
+    }
+
+    fun importBackupJson(raw: String): Int {
+        val root = JSONObject(raw)
+        if (root.optString("app") != "DoramaTV") {
+            throw IllegalArgumentException("Archivo no válido de DoramaTV")
+        }
+        val ed = sp.edit()
+        var restored = 0
+        root.optString("idioma").takeIf { it.isNotBlank() }?.let { ed.putString(KEY_IDIOMA, it) }
+        root.optString("servidor").takeIf { it.isNotBlank() }?.let { ed.putString(KEY_SERVIDOR, it) }
+        if (root.has("lowRamMode")) ed.putBoolean(KEY_LOW_RAM, root.optBoolean("lowRamMode", lowRamMode))
+        val cMb = root.optInt("cacheMb", 0)
+        if (cMb in listOf(15, 25, 50)) ed.putInt(KEY_CACHE_MB, cMb)
+
+        root.optString("continueWatching").takeIf { it.isNotBlank() }?.let {
+            val arr = JSONArray(it)
+            ed.putString(KEY_CONTINUE, arr.toString())
+            restored += arr.length()
+        }
+        root.optString("episodes").takeIf { it.isNotBlank() }?.let {
+            val obj = JSONObject(it)
+            ed.putString(KEY_EPISODES, obj.toString())
+            restored += obj.length()
+        }
+        root.optString("favorites").takeIf { it.isNotBlank() }?.let {
+            val arr = JSONArray(it)
+            ed.putString(KEY_FAVORITES, arr.toString())
+            restored += arr.length()
+        }
+        root.optString("searchHistory").takeIf { it.isNotBlank() }?.let {
+            val arr = JSONArray(it)
+            ed.putString(KEY_SEARCH_HISTORY, arr.toString())
+        }
+        ed.apply()
+        cachedContinue = null
+        cachedEpisodes = null
+        cachedFavorites = null
+        cachedSearchHistory = null
+        return restored
+    }
+
     var lastUpdateCheckMs: Long
         get() = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
         set(value) = sp.edit().putLong(KEY_LAST_UPDATE_CHECK, value).apply()
@@ -394,6 +530,7 @@ class Prefs(context: Context) {
     companion object {
         private const val KEY_IDIOMA = "idioma"
         private const val KEY_SERVIDOR = "servidor"
+        private const val KEY_LAST_WORKING_SERVER = "last_working_server"
         private const val KEY_LOW_RAM = "low_ram"
         private const val KEY_LOW_RAM_AUTO = "low_ram_auto_checked"
         private const val KEY_CACHE_MB = "cache_mb"

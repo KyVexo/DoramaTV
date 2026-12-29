@@ -431,11 +431,14 @@ class DoramasiaApi(private val prefs: Prefs) {
     private fun serverOrder(overrideServer: String?): List<String> {
         val picked = overrideServer ?: prefs.servidor
         val preferredName = SERVER_KEYS[picked]
-        return if (preferredName != null) {
-            listOf(preferredName) + DEFAULT_SERVER_ORDER.filter { it != preferredName }
-        } else {
-            DEFAULT_SERVER_ORDER
+        val lastOkName = SERVER_KEYS[prefs.lastWorkingServer]
+        val out = ArrayList<String>(DEFAULT_SERVER_ORDER.size)
+        if (preferredName != null) out.add(preferredName)
+        if (lastOkName != null && lastOkName !in out) out.add(lastOkName)
+        for (s in DEFAULT_SERVER_ORDER) {
+            if (s !in out) out.add(s)
         }
+        return out
     }
 
     private fun langPriority(overrideLang: String?): List<String> = when (overrideLang ?: prefs.idioma) {
@@ -523,7 +526,8 @@ class DoramasiaApi(private val prefs: Prefs) {
             } catch (e: Exception) {
                 if (candidates.isEmpty() && attempt == 2) throw e
             }
-            if (candidates.any { it.first == "Mixdrop" || it.first == "Ok" }) break
+            val lastOk = SERVER_KEYS[prefs.lastWorkingServer]
+            if (candidates.any { it.first == "Mixdrop" || it.first == "Ok" || (lastOk != null && it.first == lastOk) }) break
             if (attempt >= 1 && candidates.any { it.first in SUPPORTED_SERVERS }) break
         }
 
